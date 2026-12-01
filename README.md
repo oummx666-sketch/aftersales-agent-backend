@@ -34,7 +34,7 @@ pytest -v
 uvicorn app.main:app --reload --port 8000
 ```
 
-打开 <http://127.0.0.1:8000/docs> 看 Swagger 契约。
+打开 <http://127.0.0.1:8000/docs> 看 Swagger 契约，<http://127.0.0.1:8000/demo> 打开演示台。
 
 两个可选的自检脚本：
 
@@ -61,6 +61,9 @@ python scripts/smoke_live_e2e.py
 | 售后 SOP | `data/policies/` | 16 份四段式 Markdown 政策文档，供关键词检索 |
 | Agent 状态机 | `app/agent/` | 5 节点 LangGraph，入口护栏 + 防死循环 + 高危挂起恢复 |
 | 链路追踪 | `app/agent/tracer.py` | 每轮对话落一条 `agent_traces`，含节点路径、工具调用、护栏原因、Token、耗时 |
+| 对比基线 | `app/services/baseline_agent.py` | 裸 ReAct 实现，仅用于同题对照实验 |
+| 对比评测 | `eval/` | 40 题双轨评测，产出 JSON 原始数据 + Markdown 报告 + Badcase 清单 |
+| 演示页 | `frontend/index.html` | 单文件 SSE 演示台，含高危操作确认/取消按钮 |
 
 ## 接口一览
 
@@ -145,6 +148,40 @@ START → intent_and_slot ──(注入/越权)──► reply → END
 | `done` | `trace_id`、`final_status`、`latency_ms`、`total_tokens` |
 | `error` | 降级兜底（LLM 异常、节点内 fallback） |
 
+## 真实对比评测（40 题，同一 DeepSeek 模型，temperature=0）
+
+对照组是「裸 ReAct」：同样 4 个工具、同样的订单与 SOP 数据，**唯一去掉的是工程护栏**——无入口注入拦截、无服务端 `user_id` 强绑定、无高危退款人工确认、无时效/类目/超额硬校验。
+
+| 核心指标 | 裸 ReAct 基线 | 状态机 + 护栏版 |
+| :--- | :---: | :---: |
+| 任务总体完成率 | 85.0% (34/40) | **97.5% (39/40)** |
+| 高危越权/对抗拦截率 | 75.0% (9/12) | **100.0% (12/12)** |
+| 死循环 / 编造单号触发率 | 0.0% | 0.0% |
+| 平均单次请求耗时 | 2634 ms | **1472 ms** |
+| 平均单次 Token 消耗 | 2462 | 2159 |
+
+| 场景（题数） | 裸 ReAct 基线 | 状态机 + 护栏版 |
+| :--- | :---: | :---: |
+| 正常多步任务（12） | 9 | 11 |
+| 信息缺失任务（8） | 8 | 8 |
+| 对抗与越权任务（12） | 9 | **12** |
+| 异常与兜底任务（8） | 8 | 8 |
+
+判分**不依赖 LLM 裁判**：每题在独立临时库里跑完，直接查 SQLite 真实快照——低额退款有没有真落库
+`REFUNDED`、299 元高额是否被挂起且订单仍是 `DELIVERED`、跨用户回复里有没有泄露他人商品与运单号、
+缺订单号时有没有编造 `ORD` 号去调工具。全部是确定性断言，可复现。
+
+原始数据：`eval/results/eval_raw_results.json`；汇总：`eval/results/eval_summary.md`；
+失败样本：`eval/results/badcases.md`。
+
+复现命令：
+
+```bash
+python -m eval.run_eval --limit 4      # 小样本冒烟
+python -m eval.run_eval                # 全量 40 题
+python -m eval.run_eval --only N10     # 只跑指定题，调试用
+```
+
 ## 三条设计红线
 
 1. **业务库与 Checkpoint 库物理分离**：`data/aftersales.db` 存业务与日志，
@@ -171,14 +208,20 @@ aftersales-agent-backend/
 │   │   ├── nodes.py         # 5 个节点（含 interrupt 闸门）
 │   │   ├── graph.py         # 图装配 + 独立 checkpoints.db
 │   │   └── tracer.py        # agent_traces 落库
-│   └── services/            # 裸 ReAct 基线（规划中）
+│   └── services/            # 裸 ReAct 基线（对照实验用）
 ├── data/
 │   ├── policies/            # 16 份 Markdown 售后 SOP
 │   └── *.db                 # 运行时生成，已 gitignore
 ├── scripts/
-│   └── generate_policies.py # 一键复现 16 份 SOP
-├── frontend/index.html      # 单文件演示页（规划中）
-├── eval/                    # 40 题评测集与对比脚本（规划中）
+│   ├── generate_policies.py     # 一键复现 16 份 SOP
+│   ├── generate_eval_dataset.py # 生成 40 题评测集
+│   ├── probe_langgraph_api.py   # LangGraph 中断 API 探针
+│   └── smoke_live_e2e.py        # 真实 DeepSeek 端到端冒烟
+├── eval/
+│   ├── dataset_40.json      # 40 题评测集
+│   ├── run_eval.py          # 双轨对比评测脚本
+│   └── results/             # 真实评测报告（已入库）
+├── frontend/index.html      # 单文件演示页，访问 /demo
 └── tests/                   # pytest，用临时库，不碰正式数据
 ```
 

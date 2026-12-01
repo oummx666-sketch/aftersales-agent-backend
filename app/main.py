@@ -5,12 +5,12 @@ from fastapi import FastAPI, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 
 from app.agent.graph import build_agent_graph, create_sqlite_checkpointer
 from app.api.routes_chat import router as chat_router
 from app.api.routes_health import router as health_router
-from app.config import settings
+from app.config import PROJECT_ROOT, settings
 from app.db.database import init_db
 from app.schemas.common import AppError, ErrorResponse
 
@@ -91,3 +91,9 @@ async def handle_unexpected_error(request: Request, exc: Exception) -> JSONRespo
 
 app.include_router(health_router)
 app.include_router(chat_router)
+
+
+@app.get("/demo", include_in_schema=False)
+def serve_demo_page():
+    """返回单文件 SSE 与人工二次确认演示页，避免 file:// 打开时的跨域限制。"""
+    return FileResponse(PROJECT_ROOT / "frontend" / "index.html")
