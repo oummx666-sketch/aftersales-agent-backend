@@ -36,6 +36,16 @@ uvicorn app.main:app --reload --port 8000
 
 打开 <http://127.0.0.1:8000/docs> 看 Swagger 契约。
 
+两个可选的自检脚本：
+
+```bash
+# 验证本机 LangGraph 的中断/恢复 API 是否符合预期（不调模型、不写业务库）
+python scripts/probe_langgraph_api.py
+
+# 真实 DeepSeek 端到端冒烟（需在 .env 或环境变量配置真实 DEEPSEEK_API_KEY）
+python scripts/smoke_live_e2e.py
+```
+
 ## 已实现能力
 
 | 能力 | 位置 | 说明 |
@@ -49,6 +59,8 @@ uvicorn app.main:app --reload --port 8000
 | 全局异常 | `app/main.py` | 业务异常、参数校验、未捕获异常统一 JSON 化，带 `request_id` |
 | 业务工具 | `app/tools/` | 查订单 / 检索 SOP / 建工单 / 退款，统一 `ToolResult` 返回 |
 | 售后 SOP | `data/policies/` | 16 份四段式 Markdown 政策文档，供关键词检索 |
+| Agent 状态机 | `app/agent/` | 5 节点 LangGraph，入口护栏 + 防死循环 + 高危挂起恢复 |
+| 链路追踪 | `app/agent/tracer.py` | 每轮对话落一条 `agent_traces`，含节点路径、工具调用、护栏原因、Token、耗时 |
 
 ## 接口一览
 
@@ -57,8 +69,8 @@ uvicorn app.main:app --reload --port 8000
 | GET | `/api/v1/health` | 健康检查，返回三张表的数据量 |
 | GET | `/api/v1/orders/{order_id}` | 查订单，必带 `X-User-Id` 头；查他人订单返回 403 |
 | GET | `/api/v1/traces/{thread_id}` | 查某会话的全部 Agent Trace |
-| POST | `/api/v1/chat/stream` | 规划中：SSE 流式对话（事件协议已锁定） |
-| POST | `/api/v1/chat/confirm` | 规划中：高危操作人工确认恢复 |
+| POST | `/api/v1/chat/stream` | SSE 流式对话，逐节点推送 7 类事件 |
+| POST | `/api/v1/chat/confirm` | 高危操作人工二次确认，`Command(resume=...)` 恢复挂起的状态机 |
 
 统一响应：
 
@@ -94,6 +106,45 @@ uvicorn app.main:app --reload --port 8000
 5. 已签收订单按类目与时效判定：生鲜/定制不支持无理由；无理由 7 天、质量 15 天
 6. 金额 `> 50` 元且未经人工确认 → 挂起，不写任何数据
 
+## Agent 状态机
+
+```text
+START → intent_and_slot ──(注入/越权)──► reply → END
+             │ 通过
+             ▼
+        agent_decide ◄──────┐
+             │ tool_calls  │
+             ▼             │
+         tool_exec ────────┘
+             │ 需人工确认
+             ▼
+       human_confirm ──interrupt()──► 挂起（释放线程）
+             │ Command(resume)
+             ▼
+           reply → END
+```
+
+| 节点 | 职责 |
+| :--- | :--- |
+| `intent_and_slot` | 确定性正则拦截提示词注入/越权诱导，命中直接回 `reply`，**0 Token、0 幻觉**；同时重置本轮计数 |
+| `agent_decide` | 调 DeepSeek 决策；`step_count >= AGENT_MAX_STEPS` 或 LLM 异常时降级兜底 |
+| `tool_exec` | 服务端注入 `user_id` 执行工具，识别越权/超额/超时/高危信号 |
+| `human_confirm` | 节点顶部直接 `interrupt()`，挂起等人工；`approve` 才带 `human_confirmed=True` 真正退款 |
+| `reply` | 终态收口，保证 `final_reply` 与 `final_status` 完整 |
+
+**`interrupt()` 的三个关键约束**：① 必须在节点第一行调用，前面不能有任何写库副作用（恢复时该节点会从头重跑）；② 外面不能包 `try/except Exception`，否则挂起信号被吞；③ checkpoint 存独立的 `data/checkpoints.db`，不与业务库共用，避免 Windows 下写锁。
+
+### SSE 事件
+
+| event | 时机 |
+| :--- | :--- |
+| `node_update` | 进入并完成某节点 |
+| `tool_call` / `tool_result` | 工具调用前后（含 `code`、`latency_ms`） |
+| `guardrail` | 入口拦截（`action=BLOCK`）或高危挂起（`action=INTERRUPT`） |
+| `token` | 最终回复分片 |
+| `done` | `trace_id`、`final_status`、`latency_ms`、`total_tokens` |
+| `error` | 降级兜底（LLM 异常、节点内 fallback） |
+
 ## 三条设计红线
 
 1. **业务库与 Checkpoint 库物理分离**：`data/aftersales.db` 存业务与日志，
@@ -114,7 +165,12 @@ aftersales-agent-backend/
 │   ├── schemas/             # Pydantic 契约（REST + SSE）
 │   ├── db/                  # schema.sql / 连接管理 / 种子数据
 │   ├── tools/               # 4 个工具 + 业务规则常量 + 统一返回模型
-│   ├── agent/               # LangGraph 状态机 + 护栏 + 链路追踪（规划中）
+│   ├── agent/               # LangGraph 状态机 + 护栏 + 链路追踪
+│   │   ├── state.py         # AgentState 定义
+│   │   ├── guardrails.py    # 注入检测 / 安全 Tool Schema / 超时执行器
+│   │   ├── nodes.py         # 5 个节点（含 interrupt 闸门）
+│   │   ├── graph.py         # 图装配 + 独立 checkpoints.db
+│   │   └── tracer.py        # agent_traces 落库
 │   └── services/            # 裸 ReAct 基线（规划中）
 ├── data/
 │   ├── policies/            # 16 份 Markdown 售后 SOP

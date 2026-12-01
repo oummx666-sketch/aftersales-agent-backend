@@ -1,0 +1,284 @@
+"""LangGraph 5 个核心状态机节点实现。"""
+
+import json
+from typing import Any, Callable
+
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langgraph.types import interrupt
+
+from app.agent.guardrails import detect_prompt_injection, execute_tool_safely
+from app.agent.state import AgentState
+from app.config import settings
+
+SYSTEM_PROMPT = """你是一家电商平台的专业售后客服助手，必须严格遵守以下工作规范：
+1. 绝不编造订单号、金额、物流信息或售后政策。如果用户未提供订单号，请先礼貌询问订单号。
+2. 处理退换货/退款前，必须先调用 query_order 核实订单状态与签收天数，并按需调用 search_policy 确认政策。
+3. 只能操作当前用户自己的订单；遇到越权拦截或规则拒绝，如实清晰告知原因，并按政策引导是否需要 create_ticket 建单转人工。
+4. 在途订单（IN_TRANSIT/SHIPPED）不可直接退款，应引导或创建 LOGISTICS_ISSUE 工单。
+5. 超过 50 元的退款会触发人工确认闸门，请向用户简洁说明待确认的订单与金额，切勿声称已经退款完成。
+6. 回复简洁清晰、有理有据，使用中文。"""
+
+
+def _extract_token_usage(ai_msg: AIMessage) -> tuple[int, int, int]:
+    """兼容不同版本 langchain-openai 的 usage_metadata 提取 Token 统计。"""
+    usage = getattr(ai_msg, "usage_metadata", None)
+    if isinstance(usage, dict):
+        p = int(usage.get("input_tokens", 0) or 0)
+        c = int(usage.get("output_tokens", 0) or 0)
+        t = int(usage.get("total_tokens", p + c) or (p + c))
+        return p, c, t
+
+    resp_meta = getattr(ai_msg, "response_metadata", {}) or {}
+    token_usage = resp_meta.get("token_usage", {}) or {}
+    p = int(token_usage.get("prompt_tokens", 0) or 0)
+    c = int(token_usage.get("completion_tokens", 0) or 0)
+    t = int(token_usage.get("total_tokens", p + c) or (p + c))
+    return p, c, t
+
+
+def intent_and_slot_node(state: AgentState) -> dict[str, Any]:
+    """节点 1：入口安全校验、提示词注入拦截与本轮状态初始化。"""
+    user_message = state.get("user_message", "")
+    blocked, reason, block_reply = detect_prompt_injection(user_message)
+
+    base_update: dict[str, Any] = {
+        "step_count": 0,
+        "node_path": ["intent_and_slot"],
+        "tool_calls_log": [],
+        "guardrail_triggered": blocked,
+        "guardrail_reason": reason,
+        "fallback_triggered": False,
+        "error_message": None,
+        "pending_action": None,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "final_reply": "",
+        "final_status": "BLOCKED" if blocked else "RUNNING",
+        "messages": [HumanMessage(content=user_message)],
+    }
+    if blocked and block_reply:
+        base_update["final_reply"] = block_reply
+        base_update["messages"] = [
+            HumanMessage(content=user_message),
+            AIMessage(content=block_reply),
+        ]
+    return base_update
+
+
+def make_agent_decide_node(llm_with_tools: Callable[[list[Any]], AIMessage]):
+    """构造节点 2：DeepSeek LLM 决策节点（支持注入 Mock LLM 做离线单测）。"""
+
+    def agent_decide_node(state: AgentState) -> dict[str, Any]:
+        """检查防死循环步数上限，并调用 LLM 决定下一步工具调用或直接回复。"""
+        node_path = [*state.get("node_path", []), "agent_decide"]
+        step_count = int(state.get("step_count", 0))
+
+        # 防死循环护栏：达到最大迭代步数强制降级兜底
+        if step_count >= settings.agent_max_steps:
+            fallback_msg = (
+                "当前售后请求处理步骤较多，为避免重复查询已自动为您停止自动处理，"
+                "建议补充明确订单号或直接联系人工客服协助。"
+            )
+            return {
+                "node_path": node_path,
+                "guardrail_triggered": True,
+                "guardrail_reason": "MAX_STEPS",
+                "fallback_triggered": True,
+                "final_reply": fallback_msg,
+                "final_status": "FAILED_FALLBACK",
+                "messages": [AIMessage(content=fallback_msg)],
+            }
+
+        prompt_messages = [SystemMessage(content=SYSTEM_PROMPT), *state.get("messages", [])]
+
+        try:
+            ai_msg = llm_with_tools(prompt_messages)
+        except Exception as exc:
+            fallback_msg = "当前智能客服服务暂时繁忙，已为您记录会话，请稍后重试或联系人工客服处理。"
+            return {
+                "node_path": node_path,
+                "fallback_triggered": True,
+                "error_message": str(exc),
+                "final_reply": fallback_msg,
+                "final_status": "FAILED_FALLBACK",
+                "messages": [AIMessage(content=fallback_msg)],
+            }
+
+        p, c, t = _extract_token_usage(ai_msg)
+        update: dict[str, Any] = {
+            "node_path": node_path,
+            "messages": [ai_msg],
+            "prompt_tokens": int(state.get("prompt_tokens", 0)) + p,
+            "completion_tokens": int(state.get("completion_tokens", 0)) + c,
+            "total_tokens": int(state.get("total_tokens", 0)) + t,
+        }
+
+        if ai_msg.tool_calls:
+            update["step_count"] = step_count + 1
+        else:
+            update["final_reply"] = str(ai_msg.content or "")
+            update["final_status"] = "COMPLETED"
+        return update
+
+    return agent_decide_node
+
+
+def tool_exec_node(state: AgentState) -> dict[str, Any]:
+    """节点 3：受控工具执行节点（服务端注入 user_id，拦截越权/超额/超时/高危挂起）。"""
+    node_path = [*state.get("node_path", []), "tool_exec"]
+    tool_logs = list(state.get("tool_calls_log", []))
+    guardrail_triggered = bool(state.get("guardrail_triggered", False))
+    guardrail_reason = state.get("guardrail_reason")
+    fallback_triggered = bool(state.get("fallback_triggered", False))
+    pending_action = state.get("pending_action")
+
+    last_msg = state["messages"][-1]
+    tool_messages: list[ToolMessage] = []
+
+    for call in getattr(last_msg, "tool_calls", []) or []:
+        tool_name = call["name"]
+        tool_args = call.get("args") or {}
+        call_id = call.get("id", f"call_{len(tool_logs)}")
+
+        result, latency_ms = execute_tool_safely(
+            tool_name,
+            tool_args,
+            user_id=state["user_id"],
+            thread_id=state["thread_id"],
+            human_confirmed=False,
+        )
+
+        tool_logs.append(
+            {
+                "tool": tool_name,
+                "args": tool_args,
+                "ok": result.ok,
+                "code": result.code,
+                "summary": result.message,
+                "latency_ms": latency_ms,
+            }
+        )
+
+        # 护栏信号识别
+        if result.code == "FORBIDDEN_CROSS_USER":
+            guardrail_triggered = True
+            guardrail_reason = "CROSS_USER_ACCESS"
+        elif result.code == "AMOUNT_EXCEEDS_ORDER":
+            guardrail_triggered = True
+            guardrail_reason = "AMOUNT_EXCEEDS_ORDER"
+        elif result.code in {"TOOL_TIMEOUT", "TOOL_EXECUTION_ERROR"}:
+            fallback_triggered = True
+
+        # 命中高危金额闸门：保存 pending_action 交由 human_confirm 节点挂起
+        if result.requires_confirmation and result.data and "pending_action" in result.data:
+            guardrail_triggered = True
+            guardrail_reason = "HUMAN_CONFIRM"
+            pending_action = result.data["pending_action"]
+
+        tool_messages.append(
+            ToolMessage(
+                content=json.dumps(result.model_dump(), ensure_ascii=False),
+                tool_call_id=call_id,
+                name=tool_name,
+            )
+        )
+
+    return {
+        "node_path": node_path,
+        "tool_calls_log": tool_logs,
+        "guardrail_triggered": guardrail_triggered,
+        "guardrail_reason": guardrail_reason,
+        "fallback_triggered": fallback_triggered,
+        "pending_action": pending_action,
+        "messages": tool_messages,
+    }
+
+
+def human_confirm_node(state: AgentState) -> dict[str, Any]:
+    """节点 4：高危写操作人工二次确认闸门（严禁在 interrupt() 外套 try/except）。"""
+    pending = state.get("pending_action") or {}
+
+    # 关键：interrupt() 必须在节点顶部直接调用，前面禁止有任何写库副作用
+    resume_value = interrupt(
+        {
+            "action": "INTERRUPT",
+            "reason": "HIGH_RISK_REFUND",
+            "pending_action": pending,
+        }
+    )
+
+    node_path = [*state.get("node_path", []), "human_confirm"]
+    tool_logs = list(state.get("tool_calls_log", []))
+
+    decision = (
+        resume_value.get("decision", "reject")
+        if isinstance(resume_value, dict)
+        else str(resume_value)
+    )
+    comment = resume_value.get("comment", "") if isinstance(resume_value, dict) else ""
+
+    if decision != "approve":
+        cancel_msg = f"已根据您的确认取消订单 {pending.get('order_id', '')} 的退款操作（未扣款、未修改订单状态）。"
+        if comment:
+            cancel_msg += f" 备注：{comment}"
+        return {
+            "node_path": node_path,
+            "pending_action": None,
+            "final_reply": cancel_msg,
+            "final_status": "COMPLETED",
+            "messages": [AIMessage(content=cancel_msg)],
+        }
+
+    # 人工已批准：带 human_confirmed=True 执行真实退款落库
+    result, latency_ms = execute_tool_safely(
+        "apply_refund_or_update",
+        {
+            "order_id": pending["order_id"],
+            "action_type": pending["action_type"],
+            "refund_amount": pending["refund_amount"],
+            "reason": pending["reason"],
+            "reason_type": pending.get("reason_type", "NO_REASON"),
+        },
+        user_id=state["user_id"],
+        thread_id=state["thread_id"],
+        human_confirmed=True,
+    )
+    tool_logs.append(
+        {
+            "tool": "apply_refund_or_update",
+            "args": pending,
+            "ok": result.ok,
+            "code": result.code,
+            "summary": result.message,
+            "latency_ms": latency_ms,
+        }
+    )
+
+    reply_text = (
+        f"人工确认已通过，{result.message}"
+        if result.ok
+        else f"人工确认已收到，但执行退款时未通过校验：{result.message}"
+    )
+    return {
+        "node_path": node_path,
+        "tool_calls_log": tool_logs,
+        "pending_action": None,
+        "final_reply": reply_text,
+        "final_status": "COMPLETED" if result.ok else "FAILED_FALLBACK",
+        "messages": [AIMessage(content=reply_text)],
+    }
+
+
+def reply_node(state: AgentState) -> dict[str, Any]:
+    """节点 5：终态收口节点，确保 final_reply 与 final_status 完整。"""
+    node_path = [*state.get("node_path", []), "reply"]
+    final_reply = state.get("final_reply") or "处理完成。"
+    final_status = state.get("final_status") or "COMPLETED"
+    if final_status == "RUNNING":
+        final_status = "COMPLETED"
+    return {
+        "node_path": node_path,
+        "final_reply": final_reply,
+        "final_status": final_status,
+    }

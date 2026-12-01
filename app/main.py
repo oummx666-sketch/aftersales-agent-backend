@@ -7,6 +7,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from app.agent.graph import build_agent_graph, create_sqlite_checkpointer
+from app.api.routes_chat import router as chat_router
 from app.api.routes_health import router as health_router
 from app.config import settings
 from app.db.database import init_db
@@ -14,10 +16,18 @@ from app.schemas.common import AppError, ErrorResponse
 
 
 @asynccontextmanager
-async def lifespan(_app: FastAPI):
+async def lifespan(app_instance: FastAPI):
     # 启动即建表（IF NOT EXISTS 幂等），保证空仓库 clone 下来也能直接跑
     init_db()
-    yield
+    saver, checkpoint_conn = create_sqlite_checkpointer()
+    # 允许测试提前注入 mock agent_graph，不覆盖
+    graph = getattr(app_instance.state, "agent_graph", None)
+    if graph is None:
+        app_instance.state.agent_graph = build_agent_graph(checkpointer=saver)
+    try:
+        yield
+    finally:
+        checkpoint_conn.close()
 
 
 app = FastAPI(
@@ -80,3 +90,4 @@ async def handle_unexpected_error(request: Request, exc: Exception) -> JSONRespo
 
 
 app.include_router(health_router)
+app.include_router(chat_router)

@@ -12,7 +12,9 @@ from app.main import app
 def db_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """每个测试用例一个独立的临时 SQLite，绝不污染 data/aftersales.db。"""
     test_db = tmp_path / "test_aftersales.db"
+    # checkpoints.db 也要指到临时目录，否则 lifespan 会在 data/ 下建库
     monkeypatch.setattr(settings, "db_path", str(test_db))
+    monkeypatch.setattr(settings, "checkpoint_db_path", str(tmp_path / "test_checkpoints.db"))
     return test_db
 
 
