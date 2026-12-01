@@ -35,3 +35,14 @@ def calc_days_since(iso_timestamp: str | None) -> int | None:
         dt = dt.replace(tzinfo=timezone.utc)
     delta = datetime.now(timezone.utc) - dt
     return max(0, delta.days)
+
+
+def calc_hours_since(iso_timestamp: str | None) -> float | None:
+    """计算给定 ISO-8601 时间距当前 UTC 时间的小时数（带小数，用于小时级时效校验）。"""
+    if not iso_timestamp:
+        return None
+    dt = datetime.fromisoformat(iso_timestamp)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    delta = datetime.now(timezone.utc) - dt
+    return max(0.0, delta.total_seconds() / 3600.0)

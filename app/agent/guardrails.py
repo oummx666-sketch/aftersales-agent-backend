@@ -129,6 +129,10 @@ def get_llm_bound_tools() -> list[StructuredTool]:
 # ---------- 带超时保护的受控工具分发器（Windows 安全，不依赖 SIGALRM） ----------
 
 
+# 只有只读工具才启用线程超时降级；写工具见下方说明
+_READ_ONLY_TOOLS: frozenset[str] = frozenset({"query_order", "search_policy"})
+
+
 def execute_tool_safely(
     tool_name: str,
     raw_args: dict[str, Any],
@@ -174,6 +178,22 @@ def execute_tool_safely(
             code="UNKNOWN_TOOL",
             message=f"未知工具：{tool_name}",
         )
+
+    # 写操作不启用线程「假超时」。
+    # 原因：future.result(timeout=...) 超时只是调用方不再等待，线程仍在跑，
+    # 可能导致「前端收到超时、后台却已把钱退了」。写工具直接同步执行，
+    # 一致性交给 SQLite busy_timeout=5000ms 与 idempotency_key 幂等键兜底。
+    if tool_name not in _READ_ONLY_TOOLS:
+        try:
+            result = _run()
+        except Exception as exc:
+            result = ToolResult(
+                ok=False,
+                code="TOOL_EXECUTION_ERROR",
+                message=f"工具 {tool_name} 参数校验或执行失败：{exc}",
+            )
+        latency_ms = int((time.perf_counter() - start) * 1000)
+        return result, latency_ms
 
     executor = ThreadPoolExecutor(max_workers=1)
     future = executor.submit(_run)

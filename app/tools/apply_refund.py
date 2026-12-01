@@ -5,8 +5,9 @@ import uuid
 
 from app.config import settings
 from app.db.database import db_session
-from app.tools.base import ToolResult, calc_days_since, utc_now_iso
+from app.tools.base import ToolResult, calc_days_since, calc_hours_since, utc_now_iso
 from app.tools.rules import (
+    FRESH_FOOD_QUALITY_HOURS,
     NO_REASON_RETURN_DAYS,
     NON_NO_REASON_CATEGORIES,
     QUALITY_EXCHANGE_DAYS,
@@ -156,6 +157,20 @@ def apply_refund_or_update(
                         message=f"订单已签收 {days_since_delivery} 天，超过 7 天无理由退货期限。",
                     )
             elif clean_reason_type == "QUALITY_ISSUE":
+                # 生鲜是小时级时效（SOP 04：签收后 48 小时内），
+                # 必须比通用 15 天规则更严，否则文档承诺了却没人执行。
+                if category == "fresh_food":
+                    hours_since = calc_hours_since(order["delivered_at"])
+                    if hours_since is not None and hours_since > FRESH_FOOD_QUALITY_HOURS:
+                        return ToolResult(
+                            ok=False,
+                            code="EXCEEDED_48_HOURS_FRESH_FOOD",
+                            message=(
+                                f"生鲜订单已签收约 {int(hours_since)} 小时，"
+                                f"超过 {FRESH_FOOD_QUALITY_HOURS} 小时生鲜赔付时效，"
+                                "请创建质量工单转人工核实。"
+                            ),
+                        )
                 if days_since_delivery is not None and days_since_delivery > QUALITY_EXCHANGE_DAYS:
                     return ToolResult(
                         ok=False,
@@ -212,9 +227,11 @@ def apply_refund_or_update(
                     now,
                 ),
             )
+            # 取消未发货订单语义上是「订单关闭」，不是「退款」；两者在订单表里必须可区分
+            next_order_status = "CLOSED" if clean_action == "CANCEL_ORDER" else "REFUNDED"
             conn.execute(
-                "UPDATE orders SET status = 'REFUNDED', updated_at = ? WHERE order_id = ?",
-                (now, clean_order_id),
+                "UPDATE orders SET status = ?, updated_at = ? WHERE order_id = ?",
+                (next_order_status, now, clean_order_id),
             )
             record = conn.execute(
                 "SELECT * FROM refund_records WHERE refund_id = ?",

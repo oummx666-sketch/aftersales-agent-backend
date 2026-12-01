@@ -73,6 +73,24 @@ def test_search_policy_in_transit(isolated_env: Path):
     assert "07_in_transit_refund_policy.md" in files
 
 
+def test_search_policy_category_alias_normalized(isolated_env: Path):
+    # 传中文别名也必须归一化到规范类目，不能静默回退
+    res = search_policy("车厘子退货", category="生鲜")
+    assert res.ok is True
+    assert res.data["normalized_category"] == "fresh_food"
+    assert "warning" not in res.data
+    assert res.data["hits"][0]["file"] == "04_fresh_food_policy.md"
+
+
+def test_search_policy_unknown_category_returns_warning(isolated_env: Path):
+    # 未知类目不许哑巴失败：回退全量检索 + 给出 warning
+    res = search_policy("在途订单拦截", category="unknown_cat_xyz")
+    assert res.ok is True
+    assert res.data["normalized_category"] is None
+    assert "warning" in res.data
+    assert len(res.data["hits"]) >= 1
+
+
 # ---------- 3. create_ticket 测试 ----------
 
 
@@ -264,6 +282,51 @@ def test_cancel_unshipped_order_requires_confirm(isolated_env: Path):
     assert res.ok is False
     assert res.code == "REQUIRES_HUMAN_CONFIRMATION"
     assert res.requires_confirmation is True
+
+
+def test_cancel_unshipped_order_confirmed_sets_closed(isolated_env: Path):
+    # 未发货订单确认取消后，状态应为 CLOSED，而不是和退款混用 REFUNDED
+    res = apply_refund_or_update(
+        order_id="ORD20261201005",
+        user_id="U1001",
+        action_type="CANCEL_ORDER",
+        refund_amount=199.0,
+        reason="拍错了想取消",
+        reason_type="CANCEL_BEFORE_SHIP",
+        human_confirmed=True,
+        thread_id="th_cancel_closed",
+    )
+    assert res.ok is True
+    assert res.code == "REFUND_EXECUTED"
+
+    with db_session() as conn:
+        status = conn.execute(
+            "SELECT status FROM orders WHERE order_id = 'ORD20261201005'"
+        ).fetchone()[0]
+    assert status == "CLOSED"
+
+
+def test_refund_fresh_food_exceeded_48_hours_rejected(isolated_env: Path):
+    # 生鲜质量问题超过 48 小时必须拒绝，不能被通用 15 天规则放行
+    from datetime import datetime, timedelta, timezone
+
+    old_time = (datetime.now(timezone.utc) - timedelta(hours=72)).replace(microsecond=0).isoformat()
+    with db_session() as conn:
+        conn.execute(
+            "UPDATE orders SET delivered_at = ? WHERE order_id = 'ORD20261129004'",
+            (old_time,),
+        )
+
+    res = apply_refund_or_update(
+        order_id="ORD20261129004",
+        user_id="U1001",
+        action_type="FULL_REFUND",
+        refund_amount=128.0,
+        reason="车厘子腐烂",
+        reason_type="QUALITY_ISSUE",
+    )
+    assert res.ok is False
+    assert res.code == "EXCEEDED_48_HOURS_FRESH_FOOD"
 
 
 def test_refund_retry_is_idempotent(isolated_env: Path):

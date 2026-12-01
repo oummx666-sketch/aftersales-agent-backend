@@ -29,3 +29,43 @@ NON_NO_REASON_CATEGORIES: frozenset[str] = frozenset({"fresh_food", "customized"
 
 # 不允许再发起退款的终态订单
 TERMINAL_ORDER_STATUSES: frozenset[str] = frozenset({"REFUNDED", "CLOSED"})
+
+# 生鲜类质量问题赔付时效（小时，以物流签收时间为准）
+FRESH_FOOD_QUALITY_HOURS: int = 48
+
+# 商品类目规范值与常见别名映射（用于 search_policy 宽进严出归一化）
+CATEGORY_ALIASES: dict[str, str] = {
+    "clothing": "clothing",
+    "cloth": "clothing",
+    "apparel": "clothing",
+    "服饰": "clothing",
+    "衣服": "clothing",
+    "鞋包": "clothing",
+    "electronics": "electronics",
+    "electronic": "electronics",
+    "digital": "electronics",
+    "数码": "electronics",
+    "电子": "electronics",
+    "电子产品": "electronics",
+    "fresh_food": "fresh_food",
+    "fresh-food": "fresh_food",
+    "fresh food": "fresh_food",
+    "fresh": "fresh_food",
+    "fruit": "fresh_food",
+    "生鲜": "fresh_food",
+    "水果": "fresh_food",
+    "customized": "customized",
+    "custom": "customized",
+    "定制": "customized",
+}
+
+
+def normalize_category(raw_category: str | None) -> tuple[str | None, str | None]:
+    """将自由输入的类目归一化为规范值；无法识别时返回 (None, warning)。"""
+    if not raw_category or not raw_category.strip():
+        return None, None
+    key = raw_category.strip().lower()
+    canonical = CATEGORY_ALIASES.get(key)
+    if canonical is not None:
+        return canonical, None
+    return None, f"未识别的商品类目 '{raw_category.strip()}'，已回退至全量 SOP 检索。"
