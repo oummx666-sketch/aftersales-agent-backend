@@ -1,4 +1,4 @@
-"""第 1 周骨架验收测试：建表、统一响应、越权拦截、异常兜底。"""
+"""接口骨架验收测试：建表、统一响应、越权拦截、异常兜底。"""
 
 from fastapi.testclient import TestClient
 
@@ -38,7 +38,7 @@ def test_missing_header_returns_422_standard_error(client: TestClient):
 
 
 def test_traces_empty_for_new_thread(client: TestClient):
-    # 第 1 周还没有 Agent，任何 thread_id 都应返回空列表而不是报错
+    # 当前还没有 Agent，任何 thread_id 都应返回空列表而不是报错
     resp = client.get("/api/v1/traces/th_demo_001")
     assert resp.status_code == 200
     assert resp.json()["data"] == []

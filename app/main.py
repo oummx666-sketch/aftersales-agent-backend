@@ -26,7 +26,7 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# 方便第 3 周本地单文件 HTML 演示页直接调用 SSE 接口
+# 允许本地单文件 HTML 演示页直接调用 SSE 接口
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],

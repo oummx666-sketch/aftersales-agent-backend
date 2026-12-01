@@ -1,10 +1,10 @@
-# --- Web 层（第 1 周）---
+# --- Web 层 ---
 fastapi==0.115.6
 uvicorn[standard]==0.34.0
 pydantic==2.10.4
 pydantic-settings==2.7.1
 
-# --- LLM / Agent（第 2 周启用，下列为 2026-12-01 实测可用的组合，勿随意升级大版本）---
+# --- LLM / Agent（下列为 2026-12-01 实测可用的组合，勿随意升级大版本）---
 openai==3.61.0
 langgraph==1.2.24
 langgraph-checkpoint-sqlite==3.1.3

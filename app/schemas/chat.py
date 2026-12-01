@@ -1,7 +1,7 @@
 """对话与 SSE 流式事件契约。
 
-第 1 周只锁定 Schema，不实现流式逻辑；第 2 周 ``POST /chat/stream``
-与 ``POST /chat/confirm`` 直接复用这里的模型，保证前后端协议不漂移。
+这里只锁定 Schema，流式逻辑由路由层实现；``POST /chat/stream``
+与 ``POST /chat/confirm`` 直接复用这些模型，保证前后端协议不漂移。
 """
 
 from typing import Any, Literal
