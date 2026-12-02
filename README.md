@@ -72,7 +72,7 @@ python scripts/smoke_live_e2e.py
 | GET | `/api/v1/health` | 健康检查，返回三张表的数据量 |
 | GET | `/api/v1/orders/{order_id}` | 查订单，必带 `X-User-Id` 头；查他人订单返回 403 |
 | GET | `/api/v1/traces/{thread_id}` | 查某会话的全部 Agent Trace |
-| POST | `/api/v1/chat/stream` | SSE 流式对话，逐节点推送 7 类事件 |
+| POST | `/api/v1/chat/stream` | SSE 真 Token 级流式对话，实时推送 7 类事件（含 `token`、`node_update`、`tool_call`、`guardrail` 等） |
 | POST | `/api/v1/chat/confirm` | 高危操作人工二次确认，先校验挂起态（409）与归属权（403），再 `Command(resume=...)` 恢复状态机 |
 
 统一响应：
@@ -208,8 +208,8 @@ python -m eval.run_eval --modes baseline,ablation,guarded  # 指定对比组
    仅对只读工具（`query_order`、`search_policy`）启用线程超时降级；写工具（`create_ticket`、
    `apply_refund_or_update`）**直接同步执行**，靠 SQLite `busy_timeout=5000ms` 与 `idempotency_key`
    保证一致性 —— 宁可慢一点，也不要出现"前端报超时、后台已改库"的语义分裂。
-2. **检索是关键词而非语义**：`search_policy` 用标题加权 + 中文 2-gram + 类目归一化，
-   没有向量召回，同义改写的召回能力有限。16 篇 SOP 的量级够用，上千篇需要上检索服务。
+2. **检索是关键词而非语义**：`search_policy` 在应用启动时预热内存倒排索引与结构化元数据（运行期零扫盘），
+   采用标题加权 + 中文 2-gram + 类目归一化，没有向量召回，同义改写的召回能力有限。16 篇 SOP 的量级够用，上千篇需要上检索服务。
 3. **单进程架构**：SQLite + 内存状态机，不支持多实例水平扩展。这是刻意的（零运维、可讲透），
    不是没想到。
 

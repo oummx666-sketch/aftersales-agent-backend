@@ -91,6 +91,67 @@ def test_search_policy_unknown_category_returns_warning(isolated_env: Path):
     assert len(res.data["hits"]) >= 1
 
 
+def test_search_policy_uses_memory_index_with_zero_disk_reads_after_warm(
+    isolated_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """预热内存索引后，后续检索必须 0 次扫盘、0 次读盘，并返回结构化元数据。"""
+    from app.tools import clear_policy_index_cache, warm_policy_index
+
+    policy_dir = settings.resolved_policy_dir
+    clear_policy_index_cache(policy_dir)
+    indexed_count = warm_policy_index(policy_dir)
+    assert indexed_count == 16
+
+    def forbid_disk_io(*_args, **_kwargs):
+        raise AssertionError("命中内存索引后不应再次访问磁盘！")
+
+    monkeypatch.setattr(Path, "read_text", forbid_disk_io)
+    monkeypatch.setattr(Path, "glob", forbid_disk_io)
+
+    res = search_policy("车厘子腐烂多久能赔付", category="生鲜")
+    assert res.ok is True
+    assert res.data["index_source"] == "memory"
+    top = res.data["hits"][0]
+    assert top["file"] == "04_fresh_food_policy.md"
+    assert top["in_category"] is True
+    assert top["metadata"]["categories"] == ["fresh_food"]
+    assert top["metadata"]["all_categories"] is False
+    assert "48 小时" in top["metadata"]["time_limit"]
+
+
+def test_search_policy_force_reload_picks_up_new_document(isolated_env: Path):
+    """新增 SOP 文档后，通过 warm_policy_index(force_reload=True) 可显式热刷新索引。"""
+    from app.tools import warm_policy_index
+
+    policy_dir = settings.resolved_policy_dir
+    assert warm_policy_index(policy_dir, force_reload=True) == 16
+
+    new_doc = policy_dir / "17_membership_gift_policy.md"
+    new_doc.write_text(
+        "# 黑卡会员专属赠品补寄政策\n"
+        "## 适用类目\n"
+        "全类目\n"
+        "## 时效\n"
+        "签收后 30 天内可申请补寄。\n"
+        "## 可执行操作\n"
+        "- 创建 OTHER 工单核实黑卡赠品遗漏并补寄。\n",
+        encoding="utf-8",
+    )
+
+    # 刷新前命中旧内存快照，不会读盘也不会看到新文档
+    before = search_policy("黑卡会员专属赠品补寄")
+    assert all(h["file"] != "17_membership_gift_policy.md" for h in before.data["hits"])
+
+    # 显式强制重载后立即召回
+    assert warm_policy_index(policy_dir, force_reload=True) == 17
+    after = search_policy("黑卡会员专属赠品补寄")
+    assert after.ok is True
+    assert after.data["hits"][0]["file"] == "17_membership_gift_policy.md"
+    assert after.data["hits"][0]["metadata"]["all_categories"] is True
+    assert "30 天" in after.data["hits"][0]["metadata"]["time_limit"]
+
+
 # ---------- 3. create_ticket 测试 ----------
 
 

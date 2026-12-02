@@ -13,12 +13,14 @@ from app.api.routes_health import router as health_router
 from app.config import PROJECT_ROOT, settings
 from app.db.database import init_db
 from app.schemas.common import AppError, ErrorResponse
+from app.tools.search_policy import warm_policy_index
 
 
 @asynccontextmanager
 async def lifespan(app_instance: FastAPI):
-    # 启动即建表（IF NOT EXISTS 幂等），保证空仓库 clone 下来也能直接跑
+    # 启动即建表（IF NOT EXISTS 幂等）并预热 SOP 内存索引，避免运行期全量扫盘
     init_db()
+    warm_policy_index()
     saver, checkpoint_conn = create_sqlite_checkpointer()
     # 允许测试提前注入 mock agent_graph，不覆盖
     graph = getattr(app_instance.state, "agent_graph", None)

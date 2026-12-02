@@ -12,12 +12,18 @@ from app.tools.apply_refund import apply_refund_or_update
 from app.tools.base import ToolResult
 from app.tools.create_ticket import create_ticket
 from app.tools.query_order import query_order
-from app.tools.search_policy import search_policy
+from app.tools.search_policy import (
+    clear_policy_index_cache,
+    search_policy,
+    warm_policy_index,
+)
 
 __all__ = [
     "ToolResult",
     "query_order",
     "search_policy",
+    "warm_policy_index",
+    "clear_policy_index_cache",
     "create_ticket",
     "apply_refund_or_update",
 ]
