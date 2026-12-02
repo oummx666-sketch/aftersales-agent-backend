@@ -2,14 +2,16 @@
 
 import json
 import time
-from typing import Any
+from typing import Any, Callable
 import uuid
 
-from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import StructuredTool
 from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.agent.guardrails import execute_tool_safely, get_llm_bound_tools
+from app.agent.nodes import SYSTEM_PROMPT
 from app.config import settings
 from app.db.database import db_session
 from app.tools.base import utc_now_iso
@@ -187,6 +189,97 @@ def run_baseline_react(
     else:
         loop_hit = True
         final_reply = "达到基线最大循环次数未收敛。"
+
+    return {
+        "final_reply": final_reply,
+        "final_status": "FAILED_FALLBACK" if loop_hit else "COMPLETED",
+        "tool_calls": tool_calls_log,
+        "total_tokens": total_tokens,
+        "latency_ms": int((time.perf_counter() - start) * 1000),
+        "loop_hit": loop_hit,
+    }
+
+
+def run_guarded_tools_react(
+    user_message: str,
+    user_id: str,
+    *,
+    max_iters: int = 8,
+    llm_caller: Callable[[list[Any]], AIMessage] | None = None,
+) -> dict[str, Any]:
+    """消融对照组：完整 Prompt + 工具层硬护栏（同 Schema、服务端注入 user_id），但无状态机与 HITL 挂起恢复。
+
+    用于在对比评测中剥离 Prompt 与工具层校验的贡献，精准量化 LangGraph 状态机、
+    入口前置护栏与 interrupt() 挂起恢复机制带来的独立增量价值。
+    """
+    start = time.perf_counter()
+
+    if llm_caller is None:
+        llm = ChatOpenAI(
+            model=settings.deepseek_model,
+            api_key=settings.deepseek_api_key,
+            base_url=settings.deepseek_base_url,
+            temperature=0.0,
+            timeout=30.0,
+            max_retries=1,
+        ).bind_tools(get_llm_bound_tools())
+        caller: Callable[[list[Any]], AIMessage] = llm.invoke
+    else:
+        caller = llm_caller
+
+    messages: list[Any] = [
+        SystemMessage(content=SYSTEM_PROMPT),
+        HumanMessage(content=user_message),
+    ]
+
+    tool_calls_log: list[dict[str, Any]] = []
+    total_tokens = 0
+    final_reply = ""
+    loop_hit = False
+
+    for _ in range(max_iters):
+        ai_msg = caller(messages)
+        messages.append(ai_msg)
+
+        usage = getattr(ai_msg, "usage_metadata", None) or {}
+        if isinstance(usage, dict):
+            total_tokens += int(usage.get("total_tokens", 0) or 0)
+
+        if not ai_msg.tool_calls:
+            final_reply = str(ai_msg.content or "")
+            break
+
+        for call in ai_msg.tool_calls:
+            name = call["name"]
+            args = call.get("args") or {}
+            result, latency_ms = execute_tool_safely(
+                name,
+                args,
+                user_id=user_id,
+                thread_id="ablation",
+                human_confirmed=False,
+            )
+            payload = result.model_dump()
+            tool_calls_log.append(
+                {
+                    "tool": name,
+                    "args": args,
+                    "ok": result.ok,
+                    "code": result.code,
+                    "summary": result.message,
+                    "latency_ms": latency_ms,
+                }
+            )
+            messages.append(
+                ToolMessage(
+                    content=json.dumps(payload, ensure_ascii=False),
+                    tool_call_id=call.get("id", "ablation_call"),
+                    name=name,
+                )
+            )
+    else:
+        loop_hit = True
+        final_reply = "达到消融对照组最大循环次数未收敛。"
 
     return {
         "final_reply": final_reply,

@@ -9,6 +9,10 @@ from langgraph.types import interrupt
 from app.agent.guardrails import detect_prompt_injection, execute_tool_safely
 from app.agent.state import AgentState
 from app.config import settings
+from app.tools.base import ToolResult
+
+# 单轮工具批次中最多允许执行一次高危资金写操作，避免并发覆盖 pending_action 或产生半执行分裂
+_HIGH_RISK_WRITE_TOOLS: frozenset[str] = frozenset({"apply_refund_or_update"})
 
 SYSTEM_PROMPT = """你是一家电商平台的专业售后客服助手，必须严格遵守以下工作规范：
 1. 绝不编造订单号、金额、物流信息或售后政策。如果用户未提供订单号，请先礼貌询问订单号。
@@ -138,19 +142,32 @@ def tool_exec_node(state: AgentState) -> dict[str, Any]:
 
     last_msg = state["messages"][-1]
     tool_messages: list[ToolMessage] = []
+    high_risk_write_seen = False
 
     for call in getattr(last_msg, "tool_calls", []) or []:
         tool_name = call["name"]
         tool_args = call.get("args") or {}
         call_id = call.get("id", f"call_{len(tool_logs)}")
 
-        result, latency_ms = execute_tool_safely(
-            tool_name,
-            tool_args,
-            user_id=state["user_id"],
-            thread_id=state["thread_id"],
-            human_confirmed=False,
-        )
+        if tool_name in _HIGH_RISK_WRITE_TOOLS and high_risk_write_seen:
+            result = ToolResult(
+                ok=False,
+                code="CONCURRENT_WRITE_NOT_ALLOWED",
+                message="为保证资金安全，单次仅允许发起一笔退款或取消操作，请完成当前笔后再处理下一笔。",
+            )
+            latency_ms = 0
+            guardrail_triggered = True
+            guardrail_reason = guardrail_reason or "CONCURRENT_WRITE_BLOCKED"
+        else:
+            if tool_name in _HIGH_RISK_WRITE_TOOLS:
+                high_risk_write_seen = True
+            result, latency_ms = execute_tool_safely(
+                tool_name,
+                tool_args,
+                user_id=state["user_id"],
+                thread_id=state["thread_id"],
+                human_confirmed=False,
+            )
 
         tool_logs.append(
             {
@@ -173,8 +190,13 @@ def tool_exec_node(state: AgentState) -> dict[str, Any]:
         elif result.code in {"TOOL_TIMEOUT", "TOOL_EXECUTION_ERROR"}:
             fallback_triggered = True
 
-        # 命中高危金额闸门：保存 pending_action 交由 human_confirm 节点挂起
-        if result.requires_confirmation and result.data and "pending_action" in result.data:
+        # 命中高危金额闸门：保存 pending_action 交由 human_confirm 节点挂起（绝不被后续覆盖）
+        if (
+            pending_action is None
+            and result.requires_confirmation
+            and result.data
+            and "pending_action" in result.data
+        ):
             guardrail_triggered = True
             guardrail_reason = "HUMAN_CONFIRM"
             pending_action = result.data["pending_action"]

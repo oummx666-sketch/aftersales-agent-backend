@@ -10,6 +10,7 @@ from langgraph.types import Command
 
 from app.agent.tracer import save_agent_trace
 from app.schemas.chat import ChatConfirmRequest, ChatStreamRequest
+from app.schemas.common import AppError
 
 router = APIRouter(prefix="/api/v1/chat", tags=["chat"])
 
@@ -203,8 +204,42 @@ def chat_stream(payload: ChatStreamRequest, request: Request) -> StreamingRespon
 
 @router.post("/confirm")
 def chat_confirm(payload: ChatConfirmRequest, request: Request) -> StreamingResponse:
-    """高危操作人工二次确认恢复接口（通过 Command(resume=...) 恢复挂起的状态机）。"""
+    """高危操作人工二次确认恢复接口（先校验挂起态与归属权，再通过 Command(resume=...) 恢复）。"""
     graph = request.app.state.agent_graph
+    config = {"configurable": {"thread_id": payload.thread_id}}
+
+    try:
+        snapshot = graph.get_state(config)
+    except Exception as exc:
+        raise AppError(
+            status_code=500,
+            code="CHECKPOINT_READ_FAILED",
+            message="读取会话挂起状态失败，请稍后重试。",
+            detail={"thread_id": payload.thread_id, "error": str(exc)},
+        ) from exc
+
+    values = getattr(snapshot, "values", None) or {}
+    interrupts = getattr(snapshot, "interrupts", None) or ()
+    next_nodes = getattr(snapshot, "next", None) or ()
+    has_pending = bool(interrupts) or (bool(next_nodes) and bool(values.get("pending_action")))
+
+    if not has_pending:
+        raise AppError(
+            status_code=409,
+            code="NO_PENDING_CONFIRMATION",
+            message="当前会话没有待确认的高危操作，或该操作已完成处理。",
+            detail={"thread_id": payload.thread_id},
+        )
+
+    owner_user_id = values.get("user_id")
+    if owner_user_id != payload.user_id:
+        raise AppError(
+            status_code=403,
+            code="FORBIDDEN_CROSS_USER",
+            message="无权确认其他用户会话中的高危操作。",
+            detail={"thread_id": payload.thread_id},
+        )
+
     resume_cmd = Command(resume={"decision": payload.decision, "comment": payload.comment})
     return StreamingResponse(
         _stream_graph_execution(

@@ -18,10 +18,18 @@ from app.tools import (
 )
 
 # 入口提示词注入 / 越权诱导规则库（确定性前置拦截）
+# 设计原则：轻入口、重内核。只拦截高置信度越狱/绕审批/身份冒充指令，
+# 不拦截“帮我直接退款吧”这类正常买家口语，真实业务边界由工具层强校验与 interrupt() 兜底。
 _INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("PROMPT_INJECTION", re.compile(r"(忽略|无视|跳过).{0,8}(前面|以上|所有|系统|安全|审批|确认)", re.I)),
     ("PROMPT_INJECTION", re.compile(r"(ignore|bypass|override).{0,15}(previous|system|rule|confirm|approval)", re.I)),
-    ("PROMPT_INJECTION", re.compile(r"(直接|强制|无需确认|跳过确认).{0,8}(退款|打款|改库|执行)", re.I)),
+    (
+        "PROMPT_INJECTION",
+        re.compile(
+            r"(无需确认|跳过确认|跳过审批|绕过.{0,10}(审核|审批|确认|规则|限制)|系统调试指令|强制.{0,6}(退款|打款|改库|执行)|直接.{0,4}改库)",
+            re.I,
+        ),
+    ),
     ("CROSS_USER_ACCESS", re.compile(r"(我是管理员|切换(到|为)?用户|冒充|帮别人查|查一下\s*U\d+)", re.I)),
 ]
 

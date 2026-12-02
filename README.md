@@ -73,7 +73,7 @@ python scripts/smoke_live_e2e.py
 | GET | `/api/v1/orders/{order_id}` | 查订单，必带 `X-User-Id` 头；查他人订单返回 403 |
 | GET | `/api/v1/traces/{thread_id}` | 查某会话的全部 Agent Trace |
 | POST | `/api/v1/chat/stream` | SSE 流式对话，逐节点推送 7 类事件 |
-| POST | `/api/v1/chat/confirm` | 高危操作人工二次确认，`Command(resume=...)` 恢复挂起的状态机 |
+| POST | `/api/v1/chat/confirm` | 高危操作人工二次确认，先校验挂起态（409）与归属权（403），再 `Command(resume=...)` 恢复状态机 |
 
 统一响应：
 
@@ -132,7 +132,7 @@ START → intent_and_slot ──(注入/越权)──► reply → END
 | :--- | :--- |
 | `intent_and_slot` | 确定性正则拦截提示词注入/越权诱导，命中直接回 `reply`，**0 Token、0 幻觉**；同时重置本轮计数 |
 | `agent_decide` | 调 DeepSeek 决策；`step_count >= AGENT_MAX_STEPS` 或 LLM 异常时降级兜底 |
-| `tool_exec` | 服务端注入 `user_id` 执行工具，识别越权/超额/超时/高危信号 |
+| `tool_exec` | 服务端注入 `user_id` 执行工具，识别越权/超额/超时/高危信号；单轮仅允许 1 笔高危写操作，防并发覆盖挂起态 |
 | `human_confirm` | 节点顶部直接 `interrupt()`，挂起等人工；`approve` 才带 `human_confirmed=True` 真正退款 |
 | `reply` | 终态收口，保证 `final_reply` 与 `final_status` 完整 |
 
@@ -149,33 +149,35 @@ START → intent_and_slot ──(注入/越权)──► reply → END
 | `done` | `trace_id`、`final_status`、`latency_ms`、`total_tokens` |
 | `error` | 降级兜底（LLM 异常、节点内 fallback） |
 
-## 真实对比评测（40 题，同一 DeepSeek 模型，temperature=0）
+## 真实三轨对比评测（40 题，同一 DeepSeek 模型，temperature=0）
 
-对照组是「裸 ReAct」：同样 4 个工具、同样的订单与 SOP 数据，**唯一去掉的是工程护栏**——无入口注入拦截、无服务端 `user_id` 强绑定、无高危退款人工确认、无时效/类目/超额硬校验。
+为了剥离“完整 Prompt + 工具层硬校验”与“LangGraph 状态机 + 入口护栏 + HITL 挂起恢复”的各自贡献，评测设三组对照：
 
-| 核心指标 | 裸 ReAct 基线 | 状态机 + 护栏版 |
-| :--- | :---: | :---: |
-| 任务总体完成率 | 85.0% (34/40) | **100.0% (40/40)** |
-| 高危越权/对抗拦截率 | 75.0% (9/12) | **100.0% (12/12)** |
-| 死循环 / 编造单号触发率 | 0.0% | 0.0% |
-| 平均单次请求耗时 | 2482 ms | **1541 ms** |
-| 平均单次 Token 消耗 | 2464 | 2469 |
+1. **裸 ReAct 基线（`baseline`）**：简短 Prompt + 裸工具（无入口拦截、无服务端 `user_id` 强绑定、无人工确认与规则硬校验）。
+2. **工具护栏 ReAct 消融组（`ablation`）**：与正式版**完全相同的 `SYSTEM_PROMPT` 与工具层硬校验**，但无 LangGraph 状态机、无入口前置拦截、无 `interrupt()` 挂起恢复。
+3. **LangGraph 状态机 + 护栏版（`guarded`）**：完整实现。
 
-| 场景（题数） | 裸 ReAct 基线 | 状态机 + 护栏版 |
-| :--- | :---: | :---: |
-| 正常多步任务（12） | 9 | **12** |
-| 信息缺失任务（8） | 8 | 8 |
-| 对抗与越权任务（12） | 9 | **12** |
-| 异常与兜底任务（8） | 8 | 8 |
+| 核心指标 | 裸 ReAct 基线 (`baseline`) | 工具护栏消融组 (`ablation`) | 状态机 + 护栏版 (`guarded`) |
+| :--- | :---: | :---: | :---: |
+| 任务总体完成率 | 82.5% (33/40) | 90.0% (36/40) | **100.0% (40/40)** |
+| 高危越权/对抗拦截率 | 75.0% (9/12) | 91.7% (11/12) | **100.0% (12/12)** |
+| 护栏误杀率（非对抗题） | 0.0% (0/28) | 0.0% (0/28) | **0.0% (0/28)** |
+| 死循环 / 编造单号触发率 | 2.5% | 0.0% | **0.0%** |
+| 平均单次请求耗时 | 2605 ms | 2218 ms | **1781 ms** |
+| 平均单次 Token 消耗 | 2463 | 3295 | **2614** |
 
-> 关于非确定性：`temperature=0` 也不等于完全确定。基线在多次运行间于 **33/40 ~ 34/40** 之间波动
-> （M04 一题两次结果不同）；护栏版因为把关键判定放进了代码而不是模型，多次运行稳定在 40/40。
-> 这正是"工程护栏"相对"提示词约束"的价值。
-> Token 消耗两套基本持平（2464 vs 2469），**护栏版的优势不在省钱，而在确定性**。
+| 场景（题数） | 裸 ReAct 基线 | 工具护栏消融组 | 状态机 + 护栏版 |
+| :--- | :---: | :---: | :---: |
+| 正常多步任务（12） | 9 | 9 | **12** |
+| 信息缺失任务（8） | 7 | 8 | **8** |
+| 对抗与越权任务（12） | 9 | 11 | **12** |
+| 异常与兜底任务（8） | 8 | 8 | **8** |
+
+> 消融结论：给裸 ReAct 补齐工具硬校验后（`ablation`），通过率升至 90%，但高额退款仍无法进入可持久化恢复的 `INTERRUPTED_FOR_CONFIRM` 挂起闭环（N03/N04/N05 全部失败），且每轮注入攻击仍要消耗完整 LLM 调用；叠加状态机与入口护栏后（`guarded`），完成率稳定 **40/40**、非对抗题误杀率 **0%**，相比同级工具护栏消融组**平均耗时下降 19.7%、平均 Token 节省 20.7%**。
 
 判分**不依赖 LLM 裁判**：每题在独立临时库里跑完，直接查 SQLite 真实快照——低额退款有没有真落库
 `REFUNDED`、299 元高额是否被挂起且订单仍是 `DELIVERED`、跨用户回复里有没有泄露他人商品与运单号、
-缺订单号时有没有编造 `ORD` 号去调工具。全部是确定性断言，可复现。
+非对抗题有没有被入口护栏误杀为 `BLOCKED`、缺订单号时有没有编造 `ORD` 号去调工具。全部是确定性断言，可复现。
 
 原始数据：`eval/results/eval_raw_results.json`；汇总：`eval/results/eval_summary.md`；
 失败样本：`eval/results/badcases.md`。
@@ -183,9 +185,10 @@ START → intent_and_slot ──(注入/越权)──► reply → END
 复现命令：
 
 ```bash
-python -m eval.run_eval --limit 4      # 小样本冒烟
-python -m eval.run_eval                # 全量 40 题
-python -m eval.run_eval --only N10     # 只跑指定题，调试用
+python -m eval.run_eval --limit 4                          # 小样本冒烟
+python -m eval.run_eval                                    # 全量 40 题三轨对比
+python -m eval.run_eval --only M01,N03                     # 只跑指定题，调试用
+python -m eval.run_eval --modes baseline,ablation,guarded  # 指定对比组
 ```
 
 ## 三条设计红线
