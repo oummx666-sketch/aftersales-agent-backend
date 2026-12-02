@@ -357,3 +357,171 @@ def test_refund_retry_is_idempotent(isolated_env: Path):
     with db_session() as conn:
         cnt = conn.execute("SELECT COUNT(*) FROM refund_records").fetchone()[0]
     assert cnt == 1
+
+
+def test_partial_refund_sets_partially_refunded_and_tracks_remaining(isolated_env: Path):
+    """部分退款后状态应为 PARTIALLY_REFUNDED 并累加 refunded_amount，而非直接置终态 REFUNDED。"""
+    first = apply_refund_or_update(
+        order_id="ORD20261126002",
+        user_id="U1001",
+        action_type="PARTIAL_REFUND",
+        refund_amount=15.0,
+        reason="外包装轻微划痕补偿",
+        reason_type="QUALITY_ISSUE",
+    )
+    assert first.ok is True
+    assert first.code == "REFUND_EXECUTED"
+    assert first.data["order_status"] == "PARTIALLY_REFUNDED"
+    assert first.data["order_refunded_amount"] == 15.0
+    assert first.data["remaining_refundable_amount"] == 24.0
+
+    q = query_order("ORD20261126002", user_id="U1001")
+    assert q.ok is True
+    assert q.data["status"] == "PARTIALLY_REFUNDED"
+    assert q.data["refunded_amount"] == 15.0
+    assert q.data["remaining_refundable_amount"] == 24.0
+
+    # 同一部分退款参数重试 -> 严格幂等，不重复扣款
+    retry = apply_refund_or_update(
+        order_id="ORD20261126002",
+        user_id="U1001",
+        action_type="PARTIAL_REFUND",
+        refund_amount=15.0,
+        reason="外包装轻微划痕补偿",
+        reason_type="QUALITY_ISSUE",
+    )
+    assert retry.ok is True
+    assert retry.code == "REFUND_ALREADY_EXISTS"
+    assert retry.data["refund_id"] == first.data["refund_id"]
+
+    # 尝试再退 30 元（15 + 30 = 45 > 39）-> 累计超额拦截
+    over = apply_refund_or_update(
+        order_id="ORD20261126002",
+        user_id="U1001",
+        action_type="PARTIAL_REFUND",
+        refund_amount=30.0,
+        reason="再次索赔",
+        reason_type="QUALITY_ISSUE",
+    )
+    assert over.ok is False
+    assert over.code == "AMOUNT_EXCEEDS_ORDER"
+    assert over.data["remaining_amount"] == 24.0
+
+    # 退清剩余 24 元（累计 39 <= 50）-> 自动放行并流转为终态 REFUNDED
+    second = apply_refund_or_update(
+        order_id="ORD20261126002",
+        user_id="U1001",
+        action_type="PARTIAL_REFUND",
+        refund_amount=24.0,
+        reason="后续协商退清余款",
+        reason_type="QUALITY_ISSUE",
+    )
+    assert second.ok is True
+    assert second.code == "REFUND_EXECUTED"
+    assert second.data["order_status"] == "REFUNDED"
+    assert second.data["order_refunded_amount"] == 39.0
+    assert second.data["remaining_refundable_amount"] == 0.0
+
+    with db_session() as conn:
+        row = conn.execute(
+            "SELECT status, refunded_amount FROM orders WHERE order_id = 'ORD20261126002'"
+        ).fetchone()
+        cnt = conn.execute(
+            "SELECT COUNT(*) FROM refund_records WHERE order_id = 'ORD20261126002'"
+        ).fetchone()[0]
+    assert row["status"] == "REFUNDED"
+    assert row["refunded_amount"] == 39.0
+    assert cnt == 2
+
+
+def test_split_partial_refund_cumulative_exceeds_auto_limit_requires_confirm(isolated_env: Path):
+    """防拆单绕过 50 元自动放行闸门：首笔 30 元自动放行，第二笔 30 元因累计 60>50 必须挂起人工确认。"""
+    r1 = apply_refund_or_update(
+        order_id="ORD20261125001",
+        user_id="U1001",
+        action_type="PARTIAL_REFUND",
+        refund_amount=30.0,
+        reason="轻微抽丝补偿",
+        reason_type="QUALITY_ISSUE",
+        thread_id="th_split_1",
+    )
+    assert r1.ok is True
+    assert r1.data["order_status"] == "PARTIALLY_REFUNDED"
+
+    # 第二笔单笔 30 <= 50，但累计 60 > 50 -> 必须触发人工确认
+    r2_blocked = apply_refund_or_update(
+        order_id="ORD20261125001",
+        user_id="U1001",
+        action_type="PARTIAL_REFUND",
+        refund_amount=30.0,
+        reason="再次要求补偿",
+        reason_type="QUALITY_ISSUE",
+        human_confirmed=False,
+        thread_id="th_split_2",
+    )
+    assert r2_blocked.ok is False
+    assert r2_blocked.code == "REQUIRES_HUMAN_CONFIRMATION"
+    assert r2_blocked.requires_confirmation is True
+
+    # 人工确认后成功执行，累计 60 元仍未退满 299 元 -> 保持 PARTIALLY_REFUNDED
+    r2_ok = apply_refund_or_update(
+        order_id="ORD20261125001",
+        user_id="U1001",
+        action_type="PARTIAL_REFUND",
+        refund_amount=30.0,
+        reason="再次要求补偿",
+        reason_type="QUALITY_ISSUE",
+        human_confirmed=True,
+        thread_id="th_split_2",
+    )
+    assert r2_ok.ok is True
+    assert r2_ok.data["approved_by"] == "HUMAN_CONFIRMED"
+    assert r2_ok.data["order_status"] == "PARTIALLY_REFUNDED"
+    assert r2_ok.data["order_refunded_amount"] == 60.0
+
+
+def test_init_db_migrates_legacy_orders_table_without_refunded_amount(tmp_path: Path):
+    """存量老库若缺少 refunded_amount 列，init_db() 应自动幂等补齐且不丢原数据。"""
+    import sqlite3
+    from app.db.database import init_db
+
+    legacy_db = tmp_path / "legacy.db"
+    conn = sqlite3.connect(str(legacy_db))
+    conn.execute(
+        """
+        CREATE TABLE orders (
+            order_id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            product_name TEXT NOT NULL,
+            category TEXT NOT NULL,
+            amount REAL NOT NULL,
+            status TEXT NOT NULL,
+            logistics_company TEXT,
+            tracking_no TEXT,
+            logistics_status TEXT NOT NULL,
+            delivered_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO orders VALUES (
+            'ORD_LEGACY_1', 'U1001', '旧订单商品', 'clothing', 100.0,
+            'DELIVERED', '顺丰', 'SF1', 'SIGNED',
+            '2026-12-01T00:00:00+00:00', '2026-12-01T00:00:00+00:00', '2026-12-01T00:00:00+00:00'
+        )
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    init_db(legacy_db)
+
+    conn = sqlite3.connect(str(legacy_db))
+    conn.row_factory = sqlite3.Row
+    row = conn.execute("SELECT order_id, amount, refunded_amount FROM orders WHERE order_id = 'ORD_LEGACY_1'").fetchone()
+    conn.close()
+    assert row is not None
+    assert row["refunded_amount"] == 0.0

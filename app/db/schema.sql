@@ -8,7 +8,8 @@ CREATE TABLE IF NOT EXISTS orders (
     product_name      TEXT NOT NULL,
     category          TEXT NOT NULL,             -- electronics / clothing / fresh_food / customized
     amount            REAL NOT NULL CHECK (amount >= 0),
-    status            TEXT NOT NULL,             -- PAID / SHIPPED / DELIVERED / REFUND_PENDING / REFUNDED / CLOSED
+    refunded_amount   REAL NOT NULL DEFAULT 0 CHECK (refunded_amount >= 0),
+    status            TEXT NOT NULL,             -- PAID / SHIPPED / DELIVERED / PARTIALLY_REFUNDED / REFUND_PENDING / REFUNDED / CLOSED
     logistics_company TEXT,
     tracking_no       TEXT,
     logistics_status  TEXT NOT NULL,             -- NOT_SHIPPED / IN_TRANSIT / SIGNED / EXCEPTION

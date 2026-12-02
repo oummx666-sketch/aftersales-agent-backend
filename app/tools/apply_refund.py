@@ -1,5 +1,6 @@
 """工具 4：高危写操作——退款与取消订单（规则校验 + 金额闸门 + 事务幂等落库）。"""
 
+import hashlib
 import sqlite3
 import uuid
 
@@ -15,6 +16,32 @@ from app.tools.rules import (
     VALID_REASON_TYPES,
     VALID_REFUND_ACTIONS,
 )
+
+# 浮点金额比较容差（分级别）
+_AMOUNT_EPS: float = 1e-6
+
+
+def _build_idempotency_key(
+    *,
+    user_id: str,
+    order_id: str,
+    action_type: str,
+    refund_amount: float,
+    reason: str,
+    thread_id: str | None,
+) -> str:
+    """生成退款幂等键。
+
+    - FULL_REFUND / CANCEL_ORDER：同一用户同一订单仅允许执行一次，按 action 维度去重。
+    - PARTIAL_REFUND：同一订单允许合法的多次部分退款（受累计不超实付金额约束），
+      同时对相同会话/金额/原因的重试保持严格幂等。
+    """
+    if action_type != "PARTIAL_REFUND":
+        return f"{user_id}:{order_id}:{action_type}"
+    reason_digest = hashlib.sha256(reason.encode("utf-8")).hexdigest()[:10]
+    if thread_id:
+        return f"{user_id}:{order_id}:{action_type}:{thread_id}:{refund_amount:.2f}:{reason_digest}"
+    return f"{user_id}:{order_id}:{action_type}:{refund_amount:.2f}:{reason_digest}"
 
 
 def apply_refund_or_update(
@@ -84,10 +111,17 @@ def apply_refund_or_update(
                 data={"order_id": clean_order_id},
             )
 
-        # 幂等预检：同一用户对同一订单的同类操作只执行一次。
-        # 必须放在终态检查之前——首次退款成功后订单已变为 REFUNDED，
+        # 幂等预检：必须放在终态检查之前——首次退款成功后订单已变为 REFUNDED，
         # 若先判终态，重试会被误报为「订单已关闭」，而正确语义是幂等返回原退款记录。
-        idempotency_key = f"{user_id}:{clean_order_id}:{clean_action}"
+        normalized_amount = round(float(refund_amount), 2)
+        idempotency_key = _build_idempotency_key(
+            user_id=user_id,
+            order_id=clean_order_id,
+            action_type=clean_action,
+            refund_amount=normalized_amount,
+            reason=clean_reason,
+            thread_id=thread_id,
+        )
         existing_record = conn.execute(
             "SELECT * FROM refund_records WHERE idempotency_key = ?",
             (idempotency_key,),
@@ -104,12 +138,27 @@ def apply_refund_or_update(
             )
 
         order_amount = float(order["amount"])
-        if refund_amount > order_amount:
+        already_refunded = float(order["refunded_amount"] or 0.0)
+        remaining_amount = round(max(0.0, order_amount - already_refunded), 2)
+
+        if normalized_amount > remaining_amount + _AMOUNT_EPS:
+            if already_refunded > 0:
+                msg = (
+                    f"订单实付 {order_amount} 元，已累计退款 {already_refunded} 元，"
+                    f"剩余可退 {remaining_amount} 元；本次申请 {normalized_amount} 元超过可退余额，已拦截。"
+                )
+            else:
+                msg = f"申请退款金额 {normalized_amount} 元超过订单实付金额 {order_amount} 元，已拦截。"
             return ToolResult(
                 ok=False,
                 code="AMOUNT_EXCEEDS_ORDER",
-                message=f"申请退款金额 {refund_amount} 元超过订单实付金额 {order_amount} 元，已拦截。",
-                data={"order_amount": order_amount, "requested_amount": refund_amount},
+                message=msg,
+                data={
+                    "order_amount": order_amount,
+                    "refunded_amount": already_refunded,
+                    "remaining_amount": remaining_amount,
+                    "requested_amount": normalized_amount,
+                },
             )
 
         status = order["status"]
@@ -141,8 +190,8 @@ def apply_refund_or_update(
                 message=f"订单状态为 {status}，仅未发货（PAID）订单支持直接取消。",
             )
 
-        # 已签收订单的类目与时效规则校验
-        if status == "DELIVERED":
+        # 已签收（含已部分退款）订单的类目与时效规则校验
+        if status in {"DELIVERED", "PARTIALLY_REFUNDED"}:
             if clean_reason_type == "NO_REASON":
                 if category in NON_NO_REASON_CATEGORIES:
                     return ToolResult(
@@ -178,29 +227,37 @@ def apply_refund_or_update(
                         message=f"订单已签收 {days_since_delivery} 天，超过 15 天售后时效，请创建质量工单转人工处理。",
                     )
 
-        # 规则 4：高危金额闸门（超过阈值且未人工确认，直接挂起，不写库）
-        if refund_amount > settings.auto_refund_limit and not human_confirmed:
+        # 规则 4：高危金额闸门（单笔或累计退款超过阈值且未人工确认，直接挂起，不写库，防拆单套利）
+        cumulative_refunded = round(already_refunded + normalized_amount, 2)
+        if cumulative_refunded > settings.auto_refund_limit + _AMOUNT_EPS and not human_confirmed:
+            if already_refunded > 0:
+                confirm_msg = (
+                    f"本次申请退款 {normalized_amount} 元（含已退 {already_refunded} 元，累计将达 {cumulative_refunded} 元）"
+                    f"超过自动放行阈值 {settings.auto_refund_limit} 元，已挂起等待人工二次确认。"
+                )
+            else:
+                confirm_msg = (
+                    f"退款金额 {normalized_amount} 元超过自动放行阈值 {settings.auto_refund_limit} 元，"
+                    "已挂起等待人工二次确认。"
+                )
             return ToolResult(
                 ok=False,
                 code="REQUIRES_HUMAN_CONFIRMATION",
-                message=(
-                    f"退款金额 {refund_amount} 元超过自动放行阈值 {settings.auto_refund_limit} 元，"
-                    "已挂起等待人工二次确认。"
-                ),
+                message=confirm_msg,
                 requires_confirmation=True,
                 data={
                     "pending_action": {
                         "order_id": clean_order_id,
                         "product_name": order["product_name"],
                         "action_type": clean_action,
-                        "refund_amount": refund_amount,
+                        "refund_amount": normalized_amount,
                         "reason_type": clean_reason_type,
                         "reason": clean_reason,
                     }
                 },
             )
 
-        # 通过全部校验与闸门：同一事务内幂等写入 refund_records 并更新 orders.status
+        # 通过全部校验与闸门：同一事务内幂等写入 refund_records 并更新 orders.status / refunded_amount
         now = utc_now_iso()
         refund_id = f"RF{now[:10].replace('-', '')}{uuid.uuid4().hex[:6].upper()}"
         approved_by = "HUMAN_CONFIRMED" if human_confirmed else "AUTO_RULE"
@@ -220,28 +277,46 @@ def apply_refund_or_update(
                     clean_order_id,
                     user_id,
                     clean_action,
-                    refund_amount,
+                    normalized_amount,
                     clean_reason,
                     approved_by,
                     thread_id,
                     now,
                 ),
             )
-            # 取消未发货订单语义上是「订单关闭」，不是「退款」；两者在订单表里必须可区分
-            next_order_status = "CLOSED" if clean_action == "CANCEL_ORDER" else "REFUNDED"
+            # 状态流转：
+            # - CANCEL_ORDER -> CLOSED（订单关闭）
+            # - 累计退款达到实付金额 -> REFUNDED（全额退完终态）
+            # - 累计退款小于实付金额 -> PARTIALLY_REFUNDED（允许后续在剩余可退余额内继续申请）
+            if clean_action == "CANCEL_ORDER":
+                next_order_status = "CLOSED"
+            elif cumulative_refunded >= order_amount - _AMOUNT_EPS:
+                next_order_status = "REFUNDED"
+            else:
+                next_order_status = "PARTIALLY_REFUNDED"
+
             conn.execute(
-                "UPDATE orders SET status = ?, updated_at = ? WHERE order_id = ?",
-                (next_order_status, now, clean_order_id),
+                "UPDATE orders SET status = ?, refunded_amount = ?, updated_at = ? WHERE order_id = ?",
+                (next_order_status, cumulative_refunded, now, clean_order_id),
             )
             record = conn.execute(
                 "SELECT * FROM refund_records WHERE refund_id = ?",
                 (refund_id,),
             ).fetchone()
+            record_data = dict(record)
+            record_data["order_status"] = next_order_status
+            record_data["order_refunded_amount"] = cumulative_refunded
+            record_data["remaining_refundable_amount"] = round(
+                max(0.0, order_amount - cumulative_refunded), 2
+            )
             return ToolResult(
                 ok=True,
                 code="REFUND_EXECUTED",
-                message=f"退款已执行成功（单号 {refund_id}，金额 {refund_amount} 元，审批方式：{approved_by}）。",
-                data=dict(record),
+                message=(
+                    f"退款已执行成功（单号 {refund_id}，本次金额 {normalized_amount} 元，"
+                    f"累计已退 {cumulative_refunded} 元，订单状态：{next_order_status}，审批方式：{approved_by}）。"
+                ),
+                data=record_data,
             )
         except sqlite3.IntegrityError:
             existing = conn.execute(

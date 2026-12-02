@@ -7,6 +7,7 @@ class OrderOut(BaseModel):
     product_name: str
     category: str
     amount: float
+    refunded_amount: float = 0.0
     status: str
     logistics_company: str | None = None
     tracking_no: str | None = None

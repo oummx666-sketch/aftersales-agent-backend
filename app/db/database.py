@@ -33,6 +33,15 @@ def db_session(db_path: Path | None = None) -> Iterator[sqlite3.Connection]:
 
 
 def init_db(db_path: Path | None = None) -> None:
+    """初始化四张业务表，并为存量旧库幂等补齐新增字段（零迁移框架依赖）。"""
     schema_sql = SCHEMA_FILE.read_text(encoding="utf-8")
     with db_session(db_path) as conn:
         conn.executescript(schema_sql)
+        # 兼容存量老库：若 orders 表缺少 refunded_amount 列则自动补齐
+        order_cols = {
+            row["name"] for row in conn.execute("PRAGMA table_info(orders)").fetchall()
+        }
+        if "refunded_amount" not in order_cols:
+            conn.execute(
+                "ALTER TABLE orders ADD COLUMN refunded_amount REAL NOT NULL DEFAULT 0 CHECK (refunded_amount >= 0)"
+            )
