@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi.testclient import TestClient
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, AIMessageChunk
 import pytest
 
 from app.agent.graph import build_agent_graph, create_sqlite_checkpointer
@@ -376,3 +376,90 @@ def test_real_injection_and_impersonation_still_blocked(attack_msg: str, expecte
     blocked, reason, _ = detect_prompt_injection(attack_msg)
     assert blocked is True
     assert reason == expected_reason
+
+
+def test_true_token_level_sse_streaming_emits_before_node_completion(agent_env):
+    """真 Token 级 SSE 流式输出：Runnable.stream() 产出的 delta 应在 agent_decide 完成前实时推送且不重复补发。"""
+
+    class FakeStreamingRunnable:
+        def stream(self, _msgs):
+            yield AIMessageChunk(content="您好，", id="m_stream_1")
+            yield AIMessageChunk(content="已为您", id="m_stream_1")
+            yield AIMessageChunk(content="查询完成。", id="m_stream_1")
+            yield AIMessageChunk(
+                content="",
+                id="m_stream_1",
+                usage_metadata={"input_tokens": 50, "output_tokens": 12, "total_tokens": 62},
+            )
+
+    app.state.agent_graph = build_agent_graph(agent_env, llm_caller=FakeStreamingRunnable())
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/v1/chat/stream",
+            json={"thread_id": "th_stream_real", "user_id": "U1001", "message": "请问怎么申请售后"},
+        )
+        assert resp.status_code == 200
+        events = _parse_sse(resp.text)
+
+        token_indices = [idx for idx, (ev, _) in enumerate(events) if ev == "token"]
+        decide_idx = next(
+            idx for idx, (ev, data) in enumerate(events) if ev == "node_update" and data.get("node") == "agent_decide"
+        )
+        deltas = [events[idx][1]["delta"] for idx in token_indices]
+
+        # 精确 3 个上游分片，且全部在 agent_decide 节点的 node_update 之前推送，结尾绝不重复发送
+        assert deltas == ["您好，", "已为您", "查询完成。"]
+        assert all(idx < decide_idx for idx in token_indices)
+        assert events[-1][0] == "done"
+        assert events[-1][1]["final_status"] == "COMPLETED"
+        assert events[-1][1]["total_tokens"] == 62
+
+        traces = client.get("/api/v1/traces/th_stream_real").json()["data"]
+        assert len(traces) == 1
+        assert traces[0]["prompt_tokens"] == 50
+        assert traces[0]["completion_tokens"] == 12
+        assert traces[0]["total_tokens"] == 62
+
+
+def test_true_streaming_with_tool_call_then_streamed_final_reply(agent_env):
+    """两步流式：第 1 步流式吐出 tool_call_chunks 不推正文，第 2 步真流式吐出最终回复。"""
+
+    class TwoTurnStreamingRunnable:
+        def __init__(self) -> None:
+            self.turn = 0
+
+        def stream(self, _msgs):
+            self.turn += 1
+            if self.turn == 1:
+                yield AIMessageChunk(
+                    content="",
+                    id="m_t1",
+                    tool_call_chunks=[
+                        {
+                            "name": "query_order",
+                            "args": '{"order_id": "ORD20261125001"}',
+                            "id": "call_stream_1",
+                            "index": 0,
+                        }
+                    ],
+                )
+            else:
+                yield AIMessageChunk(content="您的卫衣订单", id="m_t2")
+                yield AIMessageChunk(content="已签收 3 天。", id="m_t2")
+
+    app.state.agent_graph = build_agent_graph(agent_env, llm_caller=TwoTurnStreamingRunnable())
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/v1/chat/stream",
+            json={"thread_id": "th_stream_tool", "user_id": "U1001", "message": "查一下订单 ORD20261125001"},
+        )
+        assert resp.status_code == 200
+        events = _parse_sse(resp.text)
+
+        tool_result_idx = next(idx for idx, (ev, _) in enumerate(events) if ev == "tool_result")
+        token_events = [(idx, data["delta"]) for idx, (ev, data) in enumerate(events) if ev == "token"]
+
+        assert [d for _, d in token_events] == ["您的卫衣订单", "已签收 3 天。"]
+        assert all(idx > tool_result_idx for idx, _ in token_events)
+        assert events[-1][0] == "done"
+        assert events[-1][1]["final_status"] == "COMPLETED"

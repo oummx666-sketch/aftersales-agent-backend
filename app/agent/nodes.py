@@ -1,9 +1,11 @@
 """LangGraph 5 个核心状态机节点实现。"""
 
+from collections.abc import Iterator
 import json
 from typing import Any, Callable
 
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, SystemMessage, ToolMessage
+from langgraph.config import get_stream_writer
 from langgraph.types import interrupt
 
 from app.agent.guardrails import detect_prompt_injection, execute_tool_safely
@@ -73,8 +75,78 @@ def intent_and_slot_node(state: AgentState) -> dict[str, Any]:
     return base_update
 
 
-def make_agent_decide_node(llm_with_tools: Callable[[list[Any]], AIMessage]):
-    """构造节点 2：DeepSeek LLM 决策节点（支持注入 Mock LLM 做离线单测）。"""
+def _extract_chunk_text(chunk: Any) -> str:
+    """从 AIMessageChunk 中提取纯文本增量（兼容 str 与多段 content 列表）。"""
+    content = getattr(chunk, "content", "")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and item.get("type") == "text":
+                parts.append(str(item.get("text") or ""))
+        return "".join(parts)
+    return ""
+
+
+def _invoke_llm_with_streaming(llm_with_tools: Any, prompt_messages: list[Any]) -> AIMessage:
+    """优先以真 Token 流式方式调用 LLM，并通过 LangGraph custom stream 实时推送增量。
+
+    兼容三种注入形态：
+    1. LangChain Runnable（具备 .stream()，生产环境 ChatOpenAI.bind_tools()）-> 真 Token 流式；
+    2. 返回 Iterator[AIMessageChunk] 的流式 callable -> 真 Token 流式（用于离线流式单测）；
+    3. 返回完整 AIMessage 的同步 callable -> 兼容既有离线单测。
+    """
+    stream_iter: Iterator[Any] | None = None
+    if hasattr(llm_with_tools, "stream") and callable(llm_with_tools.stream):
+        stream_iter = llm_with_tools.stream(prompt_messages)
+    else:
+        result = llm_with_tools(prompt_messages)
+        if isinstance(result, AIMessage) and not isinstance(result, AIMessageChunk):
+            return result
+        if isinstance(result, Iterator):
+            stream_iter = result
+        elif isinstance(result, AIMessageChunk):
+            stream_iter = iter([result])
+        else:
+            return result
+
+    try:
+        writer = get_stream_writer()
+    except Exception:
+        writer = None
+
+    merged: AIMessageChunk | None = None
+    saw_tool_call = False
+
+    for chunk in stream_iter:
+        if isinstance(chunk, AIMessageChunk):
+            merged = chunk if merged is None else merged + chunk
+            if getattr(chunk, "tool_call_chunks", None) or getattr(chunk, "tool_calls", None):
+                saw_tool_call = True
+            delta = _extract_chunk_text(chunk)
+            if delta and not saw_tool_call and writer is not None:
+                writer({"type": "token", "delta": delta})
+        elif isinstance(chunk, AIMessage):
+            # 若底层流直接吐出完整 AIMessage，直接转为单次结果返回
+            return chunk
+
+    if merged is None:
+        return AIMessage(content="")
+
+    # 转为标准 AIMessage 再写入 State，确保 SqliteSaver msgpack 序列化稳定无异构对象
+    return AIMessage(
+        content=merged.content,
+        tool_calls=list(merged.tool_calls or []),
+        usage_metadata=getattr(merged, "usage_metadata", None),
+        response_metadata=dict(getattr(merged, "response_metadata", None) or {}),
+    )
+
+
+def make_agent_decide_node(llm_with_tools: Any):
+    """构造节点 2：DeepSeek LLM 决策节点（支持真流式 Runnable 或 Mock LLM 离线单测）。"""
 
     def agent_decide_node(state: AgentState) -> dict[str, Any]:
         """检查防死循环步数上限，并调用 LLM 决定下一步工具调用或直接回复。"""
@@ -100,7 +172,7 @@ def make_agent_decide_node(llm_with_tools: Callable[[list[Any]], AIMessage]):
         prompt_messages = [SystemMessage(content=SYSTEM_PROMPT), *state.get("messages", [])]
 
         try:
-            ai_msg = llm_with_tools(prompt_messages)
+            ai_msg = _invoke_llm_with_streaming(llm_with_tools, prompt_messages)
         except Exception as exc:
             fallback_msg = "当前智能客服服务暂时繁忙，已为您记录会话，请稍后重试或联系人工客服处理。"
             return {

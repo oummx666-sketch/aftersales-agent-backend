@@ -45,8 +45,8 @@ def _route_after_tool(state: AgentState) -> str:
     return "agent_decide"
 
 
-def build_deepseek_llm() -> Callable[[list[Any]], AIMessage]:
-    """构建绑定了 4 个安全工具 Schema 的 DeepSeek ChatOpenAI 调用器。"""
+def build_deepseek_llm() -> Any:
+    """构建绑定了 4 个安全工具 Schema 的 DeepSeek ChatOpenAI Runnable（支持真流式 .stream() 与 usage 统计）。"""
     llm = ChatOpenAI(
         model=settings.deepseek_model,
         api_key=settings.deepseek_api_key,
@@ -54,9 +54,9 @@ def build_deepseek_llm() -> Callable[[list[Any]], AIMessage]:
         temperature=0.0,
         timeout=30.0,
         max_retries=1,
+        stream_usage=True,
     )
-    bound = llm.bind_tools(get_llm_bound_tools())
-    return bound.invoke
+    return llm.bind_tools(get_llm_bound_tools())
 
 
 def create_sqlite_checkpointer(
@@ -77,7 +77,7 @@ def create_sqlite_checkpointer(
 
 def build_agent_graph(
     checkpointer: Any,
-    llm_caller: Callable[[list[Any]], AIMessage] | None = None,
+    llm_caller: Callable[[list[Any]], Any] | Any | None = None,
 ):
     """编译并返回 5 节点售后 Agent 状态机。"""
     caller = llm_caller or build_deepseek_llm()

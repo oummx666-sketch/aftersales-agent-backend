@@ -59,9 +59,27 @@ def _stream_graph_execution(
     final_status = "COMPLETED"
     error_message: str | None = None
     step_idx = 0
+    # 跟踪真 Token 流式推送状态：LLM 最终回复若已实时逐 token 推送，结尾绝不重复发送
+    step_streamed_tokens = False
+    final_reply_already_streamed = False
 
     try:
-        for chunk in graph.stream(input_payload, config=config, stream_mode="updates"):
+        for stream_mode, chunk in graph.stream(
+            input_payload,
+            config=config,
+            stream_mode=["updates", "custom"],
+        ):
+            if stream_mode == "custom":
+                if isinstance(chunk, dict) and chunk.get("type") == "token":
+                    delta = str(chunk.get("delta") or "")
+                    if delta:
+                        step_streamed_tokens = True
+                        yield _sse("token", {"delta": delta})
+                continue
+
+            if not isinstance(chunk, dict):
+                continue
+
             for node_name, update in chunk.items():
                 if node_name == "__interrupt__":
                     # LangGraph 1.x 中断事件：推送 guardrail 挂起事件给前端弹确认按钮
@@ -125,12 +143,15 @@ def _stream_graph_execution(
                 if update.get("final_status") and update["final_status"] != "RUNNING":
                     final_status = str(update["final_status"])
 
-        # 流式推送最终文本（按小段切分，前端可逐字渲染）
-        if final_reply:
-            chunk_size = 24
-            for i in range(0, len(final_reply), chunk_size):
-                yield _sse("token", {"delta": final_reply[i : i + chunk_size]})
-        elif final_status == "INTERRUPTED_FOR_CONFIRM":
+                if node_name == "agent_decide":
+                    if update.get("final_status") == "COMPLETED" and step_streamed_tokens:
+                        final_reply_already_streamed = True
+                    step_streamed_tokens = False
+
+        # 非 LLM 节点（入口拦截/人工确认回执/降级兜底）或同步 Mock 路径：单帧推送最终文本，不再做假切分
+        if final_reply and not final_reply_already_streamed:
+            yield _sse("token", {"delta": final_reply})
+        elif final_status == "INTERRUPTED_FOR_CONFIRM" and not final_reply_already_streamed:
             yield _sse(
                 "token",
                 {"delta": "该退款金额超过自动放行阈值，已挂起等待您的二次确认，请点击下方“确认”或“取消”按钮。"},
