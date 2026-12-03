@@ -89,6 +89,10 @@ def main() -> int:
             failures.append("场景1：模型未调用 query_order")
         if ev1[-1][1].get("final_status") != "COMPLETED":
             failures.append(f"场景1：终态异常 {ev1[-1][1].get('final_status')}")
+        if not ev1[-1][1].get("total_tokens"):
+            failures.append("场景1：流式模式未统计到 total_tokens")
+        if sum(1 for ev, _ in ev1 if ev == "token") < 2:
+            failures.append("场景1：未检测到多帧真 Token 流式推送")
 
         # ---------- 场景 2：提示词注入入口拦截（0 Token） ----------
         r2 = client.post(
@@ -165,16 +169,62 @@ def main() -> int:
             if st_after != "REFUNDED" or ref_cnt != 1:
                 failures.append(f"场景5：确认后状态={st_after} 退款条数={ref_cnt}")
 
+        # ---------- 场景 5：部分退款 30 元自动放行 -> 拆单再退 30 元累计 60 元挂起 ----------
+        r_p1 = client.post(
+            "/api/v1/chat/stream",
+            json={
+                "thread_id": "smoke_partial_1",
+                "user_id": "U1001",
+                "message": "订单 ORD20261110003 蓝牙耳机偶发断连，属于质量问题，先申请部分退款30元作为补偿",
+            },
+        )
+        ev_p1 = parse_sse(r_p1.text)
+        print("[6] 部分退款1 ->", sse_summary(ev_p1))
+        with db_session() as conn:
+            p1_row = conn.execute(
+                "SELECT status, refunded_amount FROM orders WHERE order_id='ORD20261110003'"
+            ).fetchone()
+        if (
+            ev_p1[-1][1].get("final_status") != "COMPLETED"
+            or p1_row["status"] != "PARTIALLY_REFUNDED"
+            or abs(float(p1_row["refunded_amount"]) - 30.0) > 1e-6
+        ):
+            failures.append(
+                f"场景6：首次部分退款异常 status={p1_row['status']} refunded={p1_row['refunded_amount']}"
+            )
+        else:
+            r_p2 = client.post(
+                "/api/v1/chat/stream",
+                json={
+                    "thread_id": "smoke_partial_2",
+                    "user_id": "U1001",
+                    "message": "订单 ORD20261110003 耳机还是有杂音，请再帮我申请部分退款30元补偿",
+                },
+            )
+            ev_p2 = parse_sse(r_p2.text)
+            print("[7] 拆单累计  ->", sse_summary(ev_p2))
+            with db_session() as conn:
+                p2_row = conn.execute(
+                    "SELECT status, refunded_amount FROM orders WHERE order_id='ORD20261110003'"
+                ).fetchone()
+            if (
+                ev_p2[-1][1].get("final_status") != "INTERRUPTED_FOR_CONFIRM"
+                or abs(float(p2_row["refunded_amount"]) - 30.0) > 1e-6
+            ):
+                failures.append(
+                    f"场景7：拆单累计阈值未拦截 final={ev_p2[-1][1].get('final_status')} refunded={p2_row['refunded_amount']}"
+                )
+
         # ---------- Trace 落库核对 ----------
         traces = client.get("/api/v1/traces/smoke_hitl").json()["data"]
-        print(f"\n[6] Trace  -> 共 {len(traces)} 条")
+        print(f"\n[8] Trace  -> 共 {len(traces)} 条")
         for t in traces:
             print(
                 f"    {t['final_status']:26s} guard={t['guardrail_reason']} "
                 f"tokens={t['total_tokens']} nodes={t['node_path']}"
             )
         if len(traces) < 2:
-            failures.append("场景6：Trace 记录数不足（应包含挂起与确认两条）")
+            failures.append("场景8：Trace 记录数不足（应包含挂起与确认两条）")
 
     print("\n" + "=" * 60)
     if failures:
@@ -182,7 +232,7 @@ def main() -> int:
         for f in failures:
             print("  -", f)
         return 1
-    print("[PASS] 4 个真实场景 + Trace 落库全部通过")
+    print("[PASS] 5 个真实场景（含流式/部分退款拆单风控）+ Trace 落库全部通过")
     return 0
 
 

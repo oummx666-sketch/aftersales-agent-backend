@@ -89,7 +89,7 @@ def apply_refund_or_update(
             message="退款金额必须大于 0。",
         )
 
-    with db_session() as conn:
+    with db_session(immediate=True) as conn:
         order = conn.execute(
             "SELECT * FROM orders WHERE order_id = ?",
             (clean_order_id,),
@@ -295,10 +295,17 @@ def apply_refund_or_update(
             else:
                 next_order_status = "PARTIALLY_REFUNDED"
 
-            conn.execute(
-                "UPDATE orders SET status = ?, refunded_amount = ?, updated_at = ? WHERE order_id = ?",
-                (next_order_status, cumulative_refunded, now, clean_order_id),
+            cursor = conn.execute(
+                """
+                UPDATE orders
+                SET status = ?, refunded_amount = ?, updated_at = ?
+                WHERE order_id = ?
+                  AND ROUND(refunded_amount + ?, 2) <= ROUND(amount + ?, 2)
+                """,
+                (next_order_status, cumulative_refunded, now, clean_order_id, normalized_amount, _AMOUNT_EPS),
             )
+            if cursor.rowcount != 1:
+                raise RuntimeError(f"并发资金校验失败，订单 {clean_order_id} 余额已变化，事务已回滚")
             record = conn.execute(
                 "SELECT * FROM refund_records WHERE refund_id = ?",
                 (refund_id,),

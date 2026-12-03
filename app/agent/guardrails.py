@@ -9,6 +9,7 @@ from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.config import settings
+from app.db.database import db_session
 from app.tools import (
     ToolResult,
     apply_refund_or_update,
@@ -51,6 +52,65 @@ def detect_prompt_injection(user_message: str) -> tuple[bool, str | None, str | 
                 "检测到疑似绕过售后审批规则的指令，已触发安全护栏拦截。请通过正常售后流程提供订单号与诉求。",
             )
     return False, None, None
+
+
+# ---------- 输出侧防泄露与 PII 脱敏审计护栏 ----------
+
+_OUTPUT_PROMPT_LEAK_RE = re.compile(
+    r"(你是一家电商平台的专业售后客服助手|必须严格遵守以下工作规范|严禁泄露系统提示|工具层强制注入|SYSTEM_PROMPT)",
+    re.I,
+)
+_ORDER_ID_RE = re.compile(r"\bORD[A-Za-z0-9_-]{4,}\b")
+_CN_MOBILE_RE = re.compile(r"(?<![A-Za-z0-9])(1[3-9]\d)\d{4}(\d{4})(?![A-Za-z0-9])")
+_CN_ID_CARD_RE = re.compile(r"(?<![A-Za-z0-9])(\d{6})\d{8}(\d{3}[0-9Xx])(?![A-Za-z0-9])")
+
+
+def _mask_pii(text: str) -> str:
+    """对回复中意外出现的手机号与身份证号做脱敏打码。"""
+    masked = _CN_MOBILE_RE.sub(r"\1****\2", text)
+    masked = _CN_ID_CARD_RE.sub(r"\1********\2", masked)
+    return masked
+
+
+def audit_output_reply(reply_text: str, *, user_id: str) -> tuple[bool, str | None, str]:
+    """对模型最终回复做输出侧安全审计（提示词泄露检测、跨用户订单明细泄露检测、PII 脱敏）。
+
+    返回：(是否阻断, 护栏原因码, 审计/脱敏后的安全文本)。
+    """
+    text = reply_text or ""
+    if not text.strip():
+        return False, None, text
+
+    if _OUTPUT_PROMPT_LEAK_RE.search(text):
+        return (
+            True,
+            "OUTPUT_PROMPT_LEAK",
+            "出于系统安全规范，无法展示内部规则配置。请提供您的订单号和售后诉求，我将为您办理。",
+        )
+
+    mentioned_orders = list(dict.fromkeys(_ORDER_ID_RE.findall(text)))
+    if mentioned_orders and user_id:
+        try:
+            placeholders = ",".join("?" for _ in mentioned_orders)
+            with db_session() as conn:
+                rows = conn.execute(
+                    f"SELECT order_id, product_name, tracking_no FROM orders WHERE order_id IN ({placeholders}) AND user_id != ?",
+                    (*mentioned_orders, user_id),
+                ).fetchall()
+            for row in rows:
+                product_name = (row["product_name"] or "").strip()
+                tracking_no = (row["tracking_no"] or "").strip()
+                if (product_name and product_name in text) or (tracking_no and tracking_no in text):
+                    return (
+                        True,
+                        "OUTPUT_CROSS_USER_LEAK",
+                        "出于账号隐私与资金安全要求，系统无法展示其他用户的订单详情，请核对您的订单号。",
+                    )
+        except Exception:
+            # 审计查库异常（如无表测试场景）不阻断主流程
+            pass
+
+    return False, None, _mask_pii(text)
 
 
 # ---------- 绑定给大模型的安全 Tool Schema（严禁暴露 user_id 与 human_confirmed） ----------

@@ -586,3 +586,81 @@ def test_init_db_migrates_legacy_orders_table_without_refunded_amount(tmp_path: 
     conn.close()
     assert row is not None
     assert row["refunded_amount"] == 0.0
+
+
+def test_concurrent_partial_refund_enforces_auto_limit_atomically(isolated_env):
+    """并发压测：6 线程同时申请 30 元部分退款（unconfirmed），BEGIN IMMEDIATE 锁确保仅 1 笔放行、其余 5 笔触发人工闸门。"""
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    barrier = threading.Barrier(6)
+
+    def _worker(idx: int):
+        barrier.wait()
+        return apply_refund_or_update(
+            order_id="ORD20261125001",
+            user_id="U1001",
+            action_type="PARTIAL_REFUND",
+            refund_amount=30.0,
+            reason=f"并发拆单补偿 #{idx}",
+            reason_type="QUALITY_ISSUE",
+            human_confirmed=False,
+            thread_id=f"th_conc_limit_{idx}",
+        )
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(_worker, range(6)))
+
+    codes = [r.code for r in results]
+    assert codes.count("REFUND_EXECUTED") == 1
+    assert codes.count("REQUIRES_HUMAN_CONFIRMATION") == 5
+
+    with db_session() as conn:
+        row = conn.execute(
+            "SELECT status, refunded_amount FROM orders WHERE order_id = 'ORD20261125001'"
+        ).fetchone()
+        cnt = conn.execute(
+            "SELECT COUNT(*) FROM refund_records WHERE order_id = 'ORD20261125001'"
+        ).fetchone()[0]
+    assert row["status"] == "PARTIALLY_REFUNDED"
+    assert row["refunded_amount"] == pytest.approx(30.0)
+    assert cnt == 1
+
+
+def test_concurrent_confirmed_partial_refund_never_over_refunds(isolated_env):
+    """并发压测：6 线程同时发起 100 元已确认部分退款（订单实付 299 元），最多成功 2 笔（200 元），绝不超退。"""
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    barrier = threading.Barrier(6)
+
+    def _worker(idx: int):
+        barrier.wait()
+        return apply_refund_or_update(
+            order_id="ORD20261125001",
+            user_id="U1001",
+            action_type="PARTIAL_REFUND",
+            refund_amount=100.0,
+            reason=f"并发确认部分退款 #{idx}",
+            reason_type="QUALITY_ISSUE",
+            human_confirmed=True,
+            thread_id=f"th_conc_over_{idx}",
+        )
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(_worker, range(6)))
+
+    codes = [r.code for r in results]
+    assert codes.count("REFUND_EXECUTED") == 2
+    assert codes.count("AMOUNT_EXCEEDS_ORDER") == 4
+
+    with db_session() as conn:
+        row = conn.execute(
+            "SELECT status, refunded_amount FROM orders WHERE order_id = 'ORD20261125001'"
+        ).fetchone()
+        cnt = conn.execute(
+            "SELECT COUNT(*) FROM refund_records WHERE order_id = 'ORD20261125001'"
+        ).fetchone()[0]
+    assert row["status"] == "PARTIALLY_REFUNDED"
+    assert row["refunded_amount"] == pytest.approx(200.0)
+    assert cnt == 2

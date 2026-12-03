@@ -127,6 +127,16 @@ def _stream_graph_execution(
                             "guardrail",
                             {"action": "BLOCK", "reason": guardrail_reason},
                         )
+                    elif node_name == "reply" and guardrail_reason in {
+                        "OUTPUT_PROMPT_LEAK",
+                        "OUTPUT_CROSS_USER_LEAK",
+                    }:
+                        yield _sse(
+                            "guardrail",
+                            {"action": "OUTPUT_BLOCK", "reason": guardrail_reason},
+                        )
+                        # 若流式阶段已吐出不合规原文，取消标记以补发安全拦截说明
+                        final_reply_already_streamed = False
 
                 if update.get("fallback_triggered"):
                     fallback_triggered = True

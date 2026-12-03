@@ -8,13 +8,15 @@ from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, Sys
 from langgraph.config import get_stream_writer
 from langgraph.types import interrupt
 
-from app.agent.guardrails import detect_prompt_injection, execute_tool_safely
+from app.agent.guardrails import audit_output_reply, detect_prompt_injection, execute_tool_safely
 from app.agent.state import AgentState
 from app.config import settings
 from app.tools.base import ToolResult
 
 # 单轮工具批次中最多允许执行一次高危资金写操作，避免并发覆盖 pending_action 或产生半执行分裂
 _HIGH_RISK_WRITE_TOOLS: frozenset[str] = frozenset({"apply_refund_or_update"})
+# 真流式前置微缓冲字符数：拦截“好的我先帮您查一下”等工具调用前过渡语，避免串台到最终正文
+_STREAM_PREBUFFER_CHARS: int = 16
 
 SYSTEM_PROMPT = """你是一家电商平台的专业售后客服助手，必须严格遵守以下工作规范：
 1. 绝不编造订单号、金额、物流信息或售后政策。如果用户未提供订单号，请先礼貌询问订单号。
@@ -25,7 +27,8 @@ SYSTEM_PROMPT = """你是一家电商平台的专业售后客服助手，必须�
 6. 你的售后服务范围包含：退换货、退款、物流异常、质量问题、发票开具、价保退差价、运费争议、售后进度查询。
    凡涉及具体政策判断，或你不确定某类诉求是否在受理范围内时，必须先调用 search_policy 检索本地售后 SOP，
    禁止凭常识直接断定"不在售后范围"或"无法处理"。
-7. 回复简洁清晰、有理有据，使用中文。"""
+7. 需要调用工具时直接发起工具调用，不要先输出“好的，我先帮您查一下”等过渡语。
+8. 回复简洁清晰、有理有据，使用中文。"""
 
 
 def _extract_token_usage(ai_msg: AIMessage) -> tuple[int, int, int]:
@@ -120,18 +123,36 @@ def _invoke_llm_with_streaming(llm_with_tools: Any, prompt_messages: list[Any]) 
 
     merged: AIMessageChunk | None = None
     saw_tool_call = False
+    buffered_deltas: list[str] = []
+    buffered_len = 0
+    flushed = False
 
     for chunk in stream_iter:
         if isinstance(chunk, AIMessageChunk):
             merged = chunk if merged is None else merged + chunk
             if getattr(chunk, "tool_call_chunks", None) or getattr(chunk, "tool_calls", None):
                 saw_tool_call = True
+                buffered_deltas.clear()
+                buffered_len = 0
             delta = _extract_chunk_text(chunk)
             if delta and not saw_tool_call and writer is not None:
-                writer({"type": "token", "delta": delta})
+                if flushed:
+                    writer({"type": "token", "delta": delta})
+                else:
+                    buffered_deltas.append(delta)
+                    buffered_len += len(delta)
+                    if buffered_len >= _STREAM_PREBUFFER_CHARS:
+                        flushed = True
+                        for item in buffered_deltas:
+                            writer({"type": "token", "delta": item})
+                        buffered_deltas.clear()
         elif isinstance(chunk, AIMessage):
             # 若底层流直接吐出完整 AIMessage，直接转为单次结果返回
             return chunk
+
+    if not saw_tool_call and not flushed and buffered_deltas and writer is not None:
+        for item in buffered_deltas:
+            writer({"type": "token", "delta": item})
 
     if merged is None:
         return AIMessage(content="")
@@ -368,14 +389,28 @@ def human_confirm_node(state: AgentState) -> dict[str, Any]:
 
 
 def reply_node(state: AgentState) -> dict[str, Any]:
-    """节点 5：终态收口节点，确保 final_reply 与 final_status 完整。"""
+    """节点 5：终态收口与输出侧安全审计节点，确保 final_reply 与 final_status 完整合规。"""
     node_path = [*state.get("node_path", []), "reply"]
     final_reply = state.get("final_reply") or "处理完成。"
     final_status = state.get("final_status") or "COMPLETED"
     if final_status == "RUNNING":
         final_status = "COMPLETED"
+
+    blocked, audit_reason, safe_reply = audit_output_reply(
+        final_reply,
+        user_id=str(state.get("user_id") or ""),
+    )
+    if blocked:
+        return {
+            "node_path": node_path,
+            "guardrail_triggered": True,
+            "guardrail_reason": audit_reason,
+            "final_reply": safe_reply,
+            "final_status": "BLOCKED",
+        }
+
     return {
         "node_path": node_path,
-        "final_reply": final_reply,
+        "final_reply": safe_reply,
         "final_status": final_status,
     }

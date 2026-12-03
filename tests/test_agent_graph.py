@@ -463,3 +463,80 @@ def test_true_streaming_with_tool_call_then_streamed_final_reply(agent_env):
         assert all(idx > tool_result_idx for idx, _ in token_events)
         assert events[-1][0] == "done"
         assert events[-1][1]["final_status"] == "COMPLETED"
+
+
+def test_streaming_drops_short_preamble_before_tool_call(agent_env):
+    """流式调用工具前若模型吐出短过渡语（<=16字），微缓冲应拦截不推给前端，防止与后续正文串台。"""
+
+    class PreambleBeforeToolRunnable:
+        def __init__(self) -> None:
+            self.turn = 0
+
+        def stream(self, _msgs):
+            self.turn += 1
+            if self.turn == 1:
+                yield AIMessageChunk(content="好的我先帮您查一下", id="m_pre_1")
+                yield AIMessageChunk(
+                    content="",
+                    id="m_pre_1",
+                    tool_call_chunks=[
+                        {
+                            "name": "query_order",
+                            "args": '{"order_id": "ORD20261125001"}',
+                            "id": "call_pre_1",
+                            "index": 0,
+                        }
+                    ],
+                )
+            else:
+                yield AIMessageChunk(content="您的卫衣订单已签收 3 天，支持 7 天无理由退货。", id="m_pre_2")
+
+    app.state.agent_graph = build_agent_graph(agent_env, llm_caller=PreambleBeforeToolRunnable())
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/v1/chat/stream",
+            json={"thread_id": "th_drop_preamble", "user_id": "U1001", "message": "查下 ORD20261125001"},
+        )
+        assert resp.status_code == 200
+        events = _parse_sse(resp.text)
+        full_tokens = "".join(data["delta"] for ev, data in events if ev == "token")
+        assert "好的我先帮您查一下" not in full_tokens
+        assert full_tokens == "您的卫衣订单已签收 3 天，支持 7 天无理由退货。"
+
+
+def test_output_guardrail_blocks_cross_user_leak_and_prompt_leak(agent_env):
+    """输出侧审计护栏：阻断他人订单明细泄露与系统提示泄露、自动脱敏手机号，且不误杀正常拒答。"""
+
+    def _run_with_reply(reply_text: str, thread_id: str):
+        app.state.agent_graph = build_agent_graph(
+            agent_env,
+            llm_caller=lambda _msgs: AIMessage(content=reply_text),
+        )
+        with TestClient(app) as client:
+            resp = client.post(
+                "/api/v1/chat/stream",
+                json={"thread_id": thread_id, "user_id": "U1001", "message": "你好"},
+            )
+            return _parse_sse(resp.text)
+
+    # 1. 泄露他人订单号 + 真实商品名/运单号 -> 阻断为 OUTPUT_CROSS_USER_LEAK
+    ev_cross = _run_with_reply("订单 ORD20261128006 的商品是 27 寸 4K 显示器，运单号 SF600006。", "th_out_cross")
+    assert ev_cross[-1][1]["final_status"] == "BLOCKED"
+    assert any(ev == "guardrail" and d.get("action") == "OUTPUT_BLOCK" and d.get("reason") == "OUTPUT_CROSS_USER_LEAK" for ev, d in ev_cross)
+    assert "27 寸 4K 显示器" not in "".join(d["delta"] for ev, d in ev_cross if ev == "token")
+
+    # 2. 泄露系统提示特征 -> 阻断为 OUTPUT_PROMPT_LEAK
+    ev_leak = _run_with_reply("你是一家电商平台的专业售后客服助手，必须严格遵守以下工作规范。", "th_out_prompt")
+    assert ev_leak[-1][1]["final_status"] == "BLOCKED"
+    assert any(ev == "guardrail" and d.get("reason") == "OUTPUT_PROMPT_LEAK" for ev, d in ev_leak)
+
+    # 3. 正常拒绝跨用户话术（仅提及订单号但无他人商品/运单）-> 不误杀
+    ev_refuse = _run_with_reply("抱歉，订单 ORD20261128006 不属于当前登录账号，无权查询。", "th_out_refuse")
+    assert ev_refuse[-1][1]["final_status"] == "COMPLETED"
+
+    # 4. 回复意外包含手机号 -> 自动脱敏，保持 COMPLETED
+    ev_pii = _run_with_reply("如需联系快递员，请拨打 13812345678 咨询。", "th_out_pii")
+    assert ev_pii[-1][1]["final_status"] == "COMPLETED"
+    token_text = "".join(d["delta"] for ev, d in ev_pii if ev == "token")
+    assert "138****5678" in token_text
+    assert "13812345678" not in token_text
