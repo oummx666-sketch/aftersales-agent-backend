@@ -22,6 +22,7 @@ async def lifespan(app_instance: FastAPI):
     init_db()
     warm_policy_index()
     saver, checkpoint_conn = create_sqlite_checkpointer()
+    app_instance.state.checkpoint_conn = checkpoint_conn
     # 允许测试提前注入 mock agent_graph，不覆盖
     graph = getattr(app_instance.state, "agent_graph", None)
     if graph is None:

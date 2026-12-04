@@ -1,11 +1,14 @@
 import json
+import sqlite3
 from typing import Any
 
 from fastapi import APIRouter, Header, Request
 
+from app.config import settings
 from app.db.database import db_session
+from app.db.seed import seed_data
 from app.schemas.common import ApiResponse, AppError
-from app.schemas.domain import OrderOut, TraceOut
+from app.schemas.domain import MetricsSummaryOut, OrderOut, RefundRecordOut, TraceOut
 
 router = APIRouter(prefix="/api/v1", tags=["system"])
 
@@ -33,6 +36,23 @@ def health_check(request: Request) -> ApiResponse[dict]:
             "tickets": ticket_count,
             "traces": trace_count,
         },
+        request_id=getattr(request.state, "request_id", ""),
+    )
+
+
+@router.get("/orders", response_model=ApiResponse[list[OrderOut]])
+def list_user_orders(
+    request: Request,
+    x_user_id: str = Header(..., alias="X-User-Id", min_length=1),
+) -> ApiResponse[list[OrderOut]]:
+    """查询当前登录用户名下的全部订单（强绑定 X-User-Id，不返回他人订单）。"""
+    with db_session() as conn:
+        rows = conn.execute(
+            "SELECT * FROM orders WHERE user_id = ? ORDER BY created_at DESC",
+            (x_user_id,),
+        ).fetchall()
+    return ApiResponse[list[OrderOut]](
+        data=[OrderOut(**dict(r)) for r in rows],
         request_id=getattr(request.state, "request_id", ""),
     )
 
@@ -102,5 +122,159 @@ def list_traces(thread_id: str, request: Request) -> ApiResponse[list[TraceOut]]
     ]
     return ApiResponse[list[TraceOut]](
         data=items,
+        request_id=getattr(request.state, "request_id", ""),
+    )
+
+
+@router.get("/orders", response_model=ApiResponse[list[OrderOut]])
+def list_user_orders(
+    request: Request,
+    x_user_id: str = Header(..., alias="X-User-Id", min_length=1),
+) -> ApiResponse[list[OrderOut]]:
+    """按 X-User-Id 查询当前用户名下的全部订单列表。"""
+    with db_session() as conn:
+        rows = conn.execute(
+            "SELECT * FROM orders WHERE user_id = ? ORDER BY created_at DESC",
+            (x_user_id,),
+        ).fetchall()
+
+    return ApiResponse[list[OrderOut]](
+        data=[OrderOut(**dict(r)) for r in rows],
+        request_id=getattr(request.state, "request_id", ""),
+    )
+
+
+@router.get("/refunds", response_model=ApiResponse[list[RefundRecordOut]])
+def list_user_refunds(
+    request: Request,
+    x_user_id: str = Header(..., alias="X-User-Id", min_length=1),
+) -> ApiResponse[list[RefundRecordOut]]:
+    """按 X-User-Id 查询当前用户最近的退款审计记录（最多 20 条）。"""
+    with db_session() as conn:
+        rows = conn.execute(
+            "SELECT * FROM refund_records WHERE user_id = ? ORDER BY created_at DESC LIMIT 20",
+            (x_user_id,),
+        ).fetchall()
+
+    return ApiResponse[list[RefundRecordOut]](
+        data=[RefundRecordOut(**dict(r)) for r in rows],
+        request_id=getattr(request.state, "request_id", ""),
+    )
+
+
+@router.get("/metrics/summary", response_model=ApiResponse[MetricsSummaryOut])
+def get_metrics_summary(request: Request) -> ApiResponse[MetricsSummaryOut]:
+    """汇总系统运行态指标：请求数、护栏触发率、平均/P95 延迟、Token 与退款统计。"""
+    with db_session() as conn:
+        trace_rows = conn.execute(
+            "SELECT final_status, guardrail_triggered, latency_ms, total_tokens FROM agent_traces"
+        ).fetchall()
+        refund_agg = conn.execute(
+            "SELECT COUNT(*) AS cnt, COALESCE(SUM(refund_amount), 0.0) AS total_amt "
+            "FROM refund_records WHERE status = 'EXECUTED'"
+        ).fetchone()
+        ticket_count = int(conn.execute("SELECT COUNT(*) FROM tickets").fetchone()[0])
+
+    total_requests = len(trace_rows)
+    completed_count = 0
+    blocked_count = 0
+    interrupted_count = 0
+    fallback_count = 0
+    guardrail_count = 0
+    total_tokens = 0
+    latencies: list[int] = []
+
+    for row in trace_rows:
+        st = row["final_status"]
+        if st == "COMPLETED":
+            completed_count += 1
+        elif st == "BLOCKED":
+            blocked_count += 1
+        elif st == "INTERRUPTED_FOR_CONFIRM":
+            interrupted_count += 1
+        elif st == "FAILED_FALLBACK":
+            fallback_count += 1
+        if row["guardrail_triggered"]:
+            guardrail_count += 1
+        total_tokens += int(row["total_tokens"] or 0)
+        latencies.append(int(row["latency_ms"] or 0))
+
+    if total_requests > 0:
+        guardrail_trigger_rate = round(guardrail_count * 100.0 / total_requests, 1)
+        avg_latency_ms = round(sum(latencies) / total_requests)
+        latencies.sort()
+        p95_idx = min(len(latencies) - 1, int((len(latencies) - 1) * 0.95))
+        p95_latency_ms = latencies[p95_idx]
+    else:
+        guardrail_trigger_rate = 0.0
+        avg_latency_ms = 0
+        p95_latency_ms = 0
+
+    summary = MetricsSummaryOut(
+        total_requests=total_requests,
+        completed_count=completed_count,
+        blocked_count=blocked_count,
+        interrupted_count=interrupted_count,
+        fallback_count=fallback_count,
+        guardrail_trigger_rate=guardrail_trigger_rate,
+        avg_latency_ms=avg_latency_ms,
+        p95_latency_ms=p95_latency_ms,
+        total_tokens=total_tokens,
+        refund_count=int(refund_agg["cnt"] or 0),
+        total_refunded_amount=round(float(refund_agg["total_amt"] or 0.0), 2),
+        ticket_count=ticket_count,
+        auto_refund_limit=settings.auto_refund_limit,
+    )
+    return ApiResponse[MetricsSummaryOut](
+        data=summary,
+        request_id=getattr(request.state, "request_id", ""),
+    )
+
+
+@router.post("/demo/reset", response_model=ApiResponse[dict])
+def reset_demo_data(request: Request) -> ApiResponse[dict]:
+    """一键清空测试流水并恢复 6 条种子订单（仅开发环境可用）。"""
+    if settings.app_env.lower() != "dev":
+        raise AppError(
+            code="DEMO_RESET_FORBIDDEN",
+            message="仅开发环境允许重置演示数据",
+            status_code=403,
+        )
+
+    with db_session(immediate=True) as conn:
+        conn.execute("DELETE FROM refund_records;")
+        conn.execute("DELETE FROM tickets;")
+        conn.execute("DELETE FROM agent_traces;")
+        conn.execute("DELETE FROM orders;")
+
+    orders_count = seed_data()
+
+    def _clear_cp(conn: sqlite3.Connection) -> None:
+        conn.execute("PRAGMA busy_timeout = 5000;")
+        existing_tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        for tbl in ("writes", "checkpoints"):
+            if tbl in existing_tables:
+                conn.execute(f"DELETE FROM {tbl};")
+        conn.commit()
+
+    cp_conn = getattr(request.app.state, "checkpoint_conn", None)
+    if cp_conn is not None:
+        _clear_cp(cp_conn)
+    else:
+        ckpt_path = settings.resolved_checkpoint_db_path
+        if ckpt_path.exists():
+            ckpt_conn = sqlite3.connect(str(ckpt_path), timeout=5.0)
+            try:
+                _clear_cp(ckpt_conn)
+            finally:
+                ckpt_conn.close()
+
+    return ApiResponse[dict](
+        data={"reset": True, "orders": orders_count},
         request_id=getattr(request.state, "request_id", ""),
     )

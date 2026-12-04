@@ -60,3 +60,21 @@ class TraceOut(BaseModel):
     final_status: str
     error_message: str | None = None
     created_at: str
+
+
+class MetricsSummaryOut(BaseModel):
+    """全局运行态可观测与风控汇总指标。"""
+
+    total_requests: int = 0
+    completed_count: int = 0
+    blocked_count: int = 0
+    interrupted_count: int = 0
+    fallback_count: int = 0
+    guardrail_trigger_rate: float = 0.0
+    avg_latency_ms: int = 0
+    p95_latency_ms: int = 0
+    total_tokens: int = 0
+    refund_count: int = 0
+    total_refunded_amount: float = 0.0
+    ticket_count: int = 0
+    auto_refund_limit: float = 50.0
