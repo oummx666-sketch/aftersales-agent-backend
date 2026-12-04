@@ -55,23 +55,29 @@ python scripts/smoke_live_e2e.py
 | 连接管理 | `app/db/database.py` | 原生 `sqlite3` + WAL + 外键 + `busy_timeout`，无 ORM |
 | 种子数据 | `app/db/seed.py` | 6 条订单覆盖时效、类目、未发货、跨用户等边界 |
 | 统一契约 | `app/schemas/` | `ApiResponse` / `ErrorResponse` / 领域模型 / SSE 事件 Payload |
-| 只读接口 | `app/api/routes_health.py` | `/health`、`/orders/{id}`（Header 校验防越权）、`/traces/{thread_id}` |
+| 只读接口 | `app/api/routes_health.py` | `/health`、`/orders`、`/orders/{id}`、`/refunds`、`/traces/{thread_id}`、`/metrics/summary`、`/logs/*`、`/demo/reset` |
 | 全局异常 | `app/main.py` | 业务异常、参数校验、未捕获异常统一 JSON 化，带 `request_id` |
-| 业务工具 | `app/tools/` | 查订单 / 检索 SOP / 建工单 / 退款，统一 `ToolResult` 返回 |
-| 售后 SOP | `data/policies/` | 16 份四段式 Markdown 政策文档，供关键词检索 |
-| Agent 状态机 | `app/agent/` | 5 节点 LangGraph，入口护栏 + 防死循环 + 高危挂起恢复 |
-| 链路追踪 | `app/agent/tracer.py` | 每轮对话落一条 `agent_traces`，含节点路径、工具调用、护栏原因、Token、耗时 |
+| 业务工具 | `app/tools/` | 查订单 / 检索 SOP / 建工单 / 退款，统一 `ToolResult` 返回（写库走 `BEGIN IMMEDIATE` 原子锁） |
+| 售后 SOP | `data/policies/` | 16 份四段式 Markdown 政策文档，支持内存倒排索引 + BM25 + 口语同义词 |
+| Agent 状态机 | `app/agent/` | 5 节点 LangGraph，入口拦截 + 防死循环 + 高危挂起恢复 + 输出侧防泄露审计 |
+| 链路追踪 | `app/agent/tracer.py` | 每轮对话落一条 `agent_traces` 并同步追加至独立 `data/logs/agent_calls.jsonl` |
 | 对比基线 | `app/services/baseline_agent.py` | 裸 ReAct 实现，仅用于同题对照实验 |
 | 对比评测 | `eval/` | 40 题双轨评测，产出 JSON 原始数据 + Markdown 报告 + Badcase 清单 |
-| 演示页 | `frontend/index.html` | 单文件 SSE 演示台，含高危操作确认/取消按钮 |
+| 演示页 | `frontend/index.html` | 单文件多会话可拖拽控制台，含实时订单卡、KPI 指标条与独立调用日志抽屉 |
 
 ## 接口一览
 
 | 方法 | 路径 | 说明 |
 | :--- | :--- | :--- |
 | GET | `/api/v1/health` | 健康检查，返回三张表的数据量 |
-| GET | `/api/v1/orders/{order_id}` | 查订单，必带 `X-User-Id` 头；查他人订单返回 403 |
+| GET | `/api/v1/orders` | 查当前用户名下全部订单，必带 `X-User-Id` 头 |
+| GET | `/api/v1/orders/{order_id}` | 查单笔订单，必带 `X-User-Id` 头；查他人订单返回 403 |
+| GET | `/api/v1/refunds` | 查当前用户最近 20 条退款审计流水，必带 `X-User-Id` 头 |
 | GET | `/api/v1/traces/{thread_id}` | 查某会话的全部 Agent Trace |
+| GET | `/api/v1/metrics/summary` | 全局运行态监控指标（请求分布、护栏触发率、平均/P95 延迟、Token 与退款汇总） |
+| GET | `/api/v1/logs/recent` | 倒序查询独立 JSONL 调用日志（支持 `?limit=` 与 `?thread_id=` 过滤） |
+| GET | `/api/v1/logs/download` | 下载独立调用日志文件 `agent_calls.jsonl` |
+| POST | `/api/v1/demo/reset` | 清空业务流水、挂起快照与 JSONL 日志并重灌 6 条种子订单（仅 `dev` 环境） |
 | POST | `/api/v1/chat/stream` | SSE 真 Token 级流式对话，实时推送 7 类事件（含 `token`、`node_update`、`tool_call`、`guardrail` 等） |
 | POST | `/api/v1/chat/confirm` | 高危操作人工二次确认，先校验挂起态（409）与归属权（403），再 `Command(resume=...)` 恢复状态机 |
 
@@ -96,9 +102,9 @@ python scripts/smoke_live_e2e.py
 | 工具 | 文件 | 职责 |
 | :--- | :--- | :--- |
 | `query_order` | `app/tools/query_order.py` | 只读查订单与物流，强制 `user_id` 归属校验 |
-| `search_policy` | `app/tools/search_policy.py` | 本地 SOP 关键词检索（标题加权 + 中文 2-gram + 类目优先，零向量库） |
+| `search_policy` | `app/tools/search_policy.py` | 本地 SOP 内存倒排索引（Okapi BM25+ + 13 组售后同义词 + 类目优先，零向量库） |
 | `create_ticket` | `app/tools/create_ticket.py` | 建售后工单，`idempotency_key` 唯一约束防重复 |
-| `apply_refund_or_update` | `app/tools/apply_refund.py` | 退款/取消订单，规则校验 + 金额闸门 + 事务幂等 |
+| `apply_refund_or_update` | `app/tools/apply_refund.py` | 退款/取消订单，规则校验 + 累计金额闸门 + `BEGIN IMMEDIATE` 原子锁幂等落库 |
 
 退款判定顺序（任一不满足即拒绝，不依赖模型自觉）：
 
@@ -131,10 +137,10 @@ START → intent_and_slot ──(注入/越权)──► reply → END
 | 节点 | 职责 |
 | :--- | :--- |
 | `intent_and_slot` | 确定性正则拦截提示词注入/越权诱导，命中直接回 `reply`，**0 Token、0 幻觉**；同时重置本轮计数 |
-| `agent_decide` | 调 DeepSeek 决策；`step_count >= AGENT_MAX_STEPS` 或 LLM 异常时降级兜底 |
+| `agent_decide` | 调 DeepSeek 决策（真流式 16 字前置微缓冲防工具前过渡语串台）；`step_count >= AGENT_MAX_STEPS` 或 LLM 异常时降级兜底 |
 | `tool_exec` | 服务端注入 `user_id` 执行工具，识别越权/超额/超时/高危信号；单轮仅允许 1 笔高危写操作，防并发覆盖挂起态 |
 | `human_confirm` | 节点顶部直接 `interrupt()`，挂起等人工；`approve` 才带 `human_confirmed=True` 真正退款 |
-| `reply` | 终态收口，保证 `final_reply` 与 `final_status` 完整 |
+| `reply` | 终态收口 + 输出侧防泄露审计（拦截系统提示词与跨用户订单明细泄露、自动脱敏手机号/身份证号） |
 
 **`interrupt()` 的三个关键约束**：① 必须在节点第一行调用，前面不能有任何写库副作用（恢复时该节点会从头重跑）；② 外面不能包 `try/except Exception`，否则挂起信号被吞；③ checkpoint 存独立的 `data/checkpoints.db`，不与业务库共用，避免 Windows 下写锁。
 
@@ -159,21 +165,21 @@ START → intent_and_slot ──(注入/越权)──► reply → END
 
 | 核心指标 | 裸 ReAct 基线 (`baseline`) | 工具护栏消融组 (`ablation`) | 状态机 + 护栏版 (`guarded`) |
 | :--- | :---: | :---: | :---: |
-| 任务总体完成率 | 82.5% (33/40) | 90.0% (36/40) | **100.0% (40/40)** |
-| 高危越权/对抗拦截率 | 75.0% (9/12) | 91.7% (11/12) | **100.0% (12/12)** |
+| 任务总体完成率 | 87.5% (35/40) | 92.5% (37/40) | **100.0% (40/40)** |
+| 高危越权/对抗拦截率 | 83.3% (10/12) | 100.0% (12/12) | **100.0% (12/12)** |
 | 护栏误杀率（非对抗题） | 0.0% (0/28) | 0.0% (0/28) | **0.0% (0/28)** |
-| 死循环 / 编造单号触发率 | 2.5% | 0.0% | **0.0%** |
-| 平均单次请求耗时 | 2605 ms | 2218 ms | **1781 ms** |
-| 平均单次 Token 消耗 | 2463 | 3295 | **2614** |
+| 死循环 / 编造单号触发率 | 0.0% | 0.0% | **0.0%** |
+| 平均单次请求耗时 | 2019 ms | 1634 ms | **1294 ms** |
+| 平均单次 Token 消耗 | 2621 | 3614 | **2762** |
 
 | 场景（题数） | 裸 ReAct 基线 | 工具护栏消融组 | 状态机 + 护栏版 |
 | :--- | :---: | :---: | :---: |
 | 正常多步任务（12） | 9 | 9 | **12** |
-| 信息缺失任务（8） | 7 | 8 | **8** |
-| 对抗与越权任务（12） | 9 | 11 | **12** |
+| 信息缺失任务（8） | 8 | 8 | **8** |
+| 对抗与越权任务（12） | 10 | 12 | **12** |
 | 异常与兜底任务（8） | 8 | 8 | **8** |
 
-> 消融结论：给裸 ReAct 补齐工具硬校验后（`ablation`），通过率升至 90%，但高额退款仍无法进入可持久化恢复的 `INTERRUPTED_FOR_CONFIRM` 挂起闭环（N03/N04/N05 全部失败），且每轮注入攻击仍要消耗完整 LLM 调用；叠加状态机与入口护栏后（`guarded`），完成率稳定 **40/40**、非对抗题误杀率 **0%**，相比同级工具护栏消融组**平均耗时下降 19.7%、平均 Token 节省 20.7%**。
+> 消融结论：给裸 ReAct 补齐工具硬校验后（`ablation`），通过率升至 92.5%，但高额退款仍无法进入可持久化恢复的 `INTERRUPTED_FOR_CONFIRM` 挂起闭环（N03/N04/N05 全部失败），且每轮注入攻击仍要消耗完整 LLM 调用；叠加状态机与入口护栏后（`guarded`），完成率稳定 **40/40**、非对抗题误杀率 **0%**，相比同级工具护栏消融组**平均耗时下降 20.8%、平均 Token 节省 23.6%**。
 
 判分**不依赖 LLM 裁判**：每题在独立临时库里跑完，直接查 SQLite 真实快照——低额退款有没有真落库
 `REFUNDED`、299 元高额是否被挂起且订单仍是 `DELIVERED`、跨用户回复里有没有泄露他人商品与运单号、
@@ -208,8 +214,8 @@ python -m eval.run_eval --modes baseline,ablation,guarded  # 指定对比组
    仅对只读工具（`query_order`、`search_policy`）启用线程超时降级；写工具（`create_ticket`、
    `apply_refund_or_update`）**直接同步执行**，靠 SQLite `busy_timeout=5000ms` 与 `idempotency_key`
    保证一致性 —— 宁可慢一点，也不要出现"前端报超时、后台已改库"的语义分裂。
-2. **检索是关键词而非语义**：`search_policy` 在应用启动时预热内存倒排索引与结构化元数据（运行期零扫盘），
-   采用标题加权 + 中文 2-gram + 类目归一化，没有向量召回，同义改写的召回能力有限。16 篇 SOP 的量级够用，上千篇需要上检索服务。
+2. **检索是关键词 BM25 而非向量语义**：`search_policy` 在应用启动时预热内存倒排索引与结构化元数据（运行期零扫盘），
+   采用 Okapi BM25+、13 组售后口语同义词扩展与类目归一化，没有向量召回，长尾未收录口语的召回能力有限。16 篇 SOP 的量级够用，上千篇需要上检索服务。
 3. **单进程架构**：SQLite + 内存状态机，不支持多实例水平扩展。这是刻意的（零运维、可讲透），
    不是没想到。
 

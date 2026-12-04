@@ -664,3 +664,33 @@ def test_concurrent_confirmed_partial_refund_never_over_refunds(isolated_env):
     assert row["status"] == "PARTIALLY_REFUNDED"
     assert row["refunded_amount"] == pytest.approx(200.0)
     assert cnt == 2
+
+
+def test_search_policy_synonym_expansion_for_colloquial_queries(isolated_env: Path):
+    """口语同义词扩展：未直呼政策专有名词时，仍能借由同义词精准召回对应 SOP。"""
+    r_fresh = search_policy("水果烂了发霉怎么办")
+    assert r_fresh.ok is True
+    assert r_fresh.data["expanded_terms"]
+    assert r_fresh.data["hits"][0]["file"] == "04_fresh_food_policy.md"
+
+    r_price = search_policy("买贵了能退差价吗")
+    assert r_price.ok is True
+    assert r_price.data["hits"][0]["file"] == "13_price_protection_policy.md"
+
+    r_cloth = search_policy("衣服尺码太大不想要了")
+    assert r_cloth.ok is True
+    assert r_cloth.data["hits"][0]["file"] in {
+        "01_return_7days_clothing.md",
+        "02_return_7days_electronics.md",
+    }
+
+
+def test_search_policy_bm25_idf_prefers_specific_terms_over_common_noise(isolated_env: Path):
+    """BM25 IDF 区分度：高区分口语词命中对应专属政策而非高频通用词文档。"""
+    r_inv = search_policy("报销抬头电子票")
+    assert r_inv.ok is True
+    assert r_inv.data["hits"][0]["file"] == "14_invoice_and_receipt_policy.md"
+
+    r_fee = search_policy("快递费运费险谁出")
+    assert r_fee.ok is True
+    assert r_fee.data["hits"][0]["file"] == "09_return_shipping_fee.md"

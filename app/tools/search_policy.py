@@ -1,6 +1,8 @@
-"""工具 2：本地 Markdown 售后 SOP 内存倒排索引检索（启动预热 + 结构化元数据，零每次扫盘）。"""
+"""工具 2：本地 Markdown 售后 SOP 内存倒排索引 + 纯 Python BM25 与同义词检索（零每次扫盘）。"""
 
+from collections import Counter
 from dataclasses import dataclass
+import math
 from pathlib import Path
 import re
 import threading
@@ -14,10 +16,27 @@ _WORD_RE = re.compile(r"[a-z0-9_]+|[\u4e00-\u9fff]+")
 # 规范商品类目集合（用于从「## 适用类目」段落提取结构化类目元数据）
 _CANONICAL_CATEGORIES: frozenset[str] = frozenset(CATEGORY_ALIASES.values())
 
+# 售后高频口语 -> 规范 SOP 术语同义扩展表（纯内存词典，零外部模型依赖）
+_SYNONYM_GROUPS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    (("不想要", "不喜欢", "买错了", "尺码不合适", "太大", "太小", "拍错了"), ("7天无理由", "退货")),
+    (("烂了", "坏果", "变质", "发霉", "不新鲜", "化冻", "压坏"), ("生鲜", "腐烂", "破损", "赔付", "48小时")),
+    (("降价", "买贵了", "退差价", "保价"), ("价保", "差价")),
+    (("开发票", "电子发票", "电子票", "收据", "报销", "抬头"), ("发票", "凭证")),
+    (("少发", "漏发", "发错货", "错发", "缺件", "少件"), ("错发", "漏发", "补发")),
+    (("快递丢了", "丢件", "物流停滞", "卡住了", "没更新", "物流延迟"), ("物流", "延迟", "丢件", "异常")),
+    (("还没发货", "未发货", "取消订单", "不想买了"), ("未发货", "取消订单")),
+    (("在途", "运输中", "已经发货", "快递路上", "拒收"), ("在途", "物流工单", "拦截")),
+    (("坏了", "故障", "开不了机", "断连", "杂音", "质量问题"), ("质量问题", "15天", "换货")),
+    (("邮费", "快递费", "运费险", "谁出运费"), ("运费", "退货运费")),
+    (("刻字", "定制", "专属", "定做"), ("定制", "非质量问题")),
+    (("部分退款", "补偿", "赔付", "差价补偿"), ("部分退款", "补偿")),
+    (("人工", "投诉", "升级", "专员"), ("人工", "工单", "升级")),
+)
+
 
 @dataclass(frozen=True)
 class PolicyDocument:
-    """已索引的单篇售后 SOP 文档及其结构化元数据。"""
+    """已索引的单篇售后 SOP 文档及其结构化元数据与 BM25 词频统计。"""
 
     file: str
     title: str
@@ -28,18 +47,57 @@ class PolicyDocument:
     has_category_section: bool
     title_tokens: frozenset[str]
     body_tokens: frozenset[str]
+    title_tf: dict[str, int]
+    title_len: int
+    body_tf: dict[str, int]
+    body_len: int
+
+
+def _bm25_term_score(
+    tf: int,
+    doc_len: int,
+    avg_len: float,
+    df: int,
+    doc_count: int,
+    *,
+    k1: float = 1.5,
+    b: float = 0.75,
+) -> float:
+    """计算单个词项的 Okapi BM25+ 相关性得分（IDF 恒正，零除零风险）。"""
+    if tf <= 0 or doc_count <= 0:
+        return 0.0
+    idf = math.log(1.0 + (doc_count - df + 0.5) / (df + 0.5))
+    norm = 1.0 - b + b * (doc_len / max(avg_len, 1.0))
+    return idf * (tf * (k1 + 1.0)) / (tf + k1 * norm)
 
 
 class PolicyIndex:
-    """不可变内存倒排索引：一次建索引，后续检索纯内存计算、零磁盘 I/O。"""
+    """不可变内存 BM25 倒排索引：一次建索引，后续检索纯内存计算、零磁盘 I/O。"""
 
     def __init__(self, policy_dir: Path, documents: list[PolicyDocument]) -> None:
         self.policy_dir = policy_dir
         self.documents: tuple[PolicyDocument, ...] = tuple(documents)
+        self.doc_count: int = len(self.documents)
+        self.avg_title_len: float = (
+            sum(d.title_len for d in self.documents) / self.doc_count if self.doc_count else 1.0
+        )
+        self.avg_body_len: float = (
+            sum(d.body_len for d in self.documents) / self.doc_count if self.doc_count else 1.0
+        )
+
         inverted: dict[str, set[int]] = {}
+        df_title: Counter[str] = Counter()
+        df_body: Counter[str] = Counter()
         for idx, doc in enumerate(self.documents):
+            for tok in doc.title_tokens:
+                df_title[tok] += 1
+            for tok in doc.body_tokens:
+                df_body[tok] += 1
             for tok in doc.title_tokens | doc.body_tokens:
                 inverted.setdefault(tok, set()).add(idx)
+
+        self.df_title: dict[str, int] = dict(df_title)
+        self.df_body: dict[str, int] = dict(df_body)
         self.inverted_index: dict[str, frozenset[int]] = {
             tok: frozenset(doc_ids) for tok, doc_ids in inverted.items()
         }
@@ -50,13 +108,17 @@ class PolicyIndex:
         canonical_category: str | None = None,
         top_k: int = 3,
     ) -> list[dict]:
-        """利用内存倒排表召回候选文档，再按类目元数据与相关性打分排序。"""
-        query_tokens = _tokenize(clean_query)
+        """利用内存倒排表召回候选文档，再按同义词加权 BM25 与类目元数据排序。"""
+        orig_tokens = set(_tokenize(clean_query))
         if canonical_category:
-            query_tokens |= _tokenize(canonical_category)
+            orig_tokens |= _tokenize(canonical_category)
+
+        _, expanded_tokens_list = _expand_query_terms(clean_query)
+        expanded_token_set = set(expanded_tokens_list) - orig_tokens
+        all_query_tokens = orig_tokens | expanded_token_set
 
         candidate_ids: set[int] = set()
-        for tok in query_tokens:
+        for tok in all_query_tokens:
             matched = self.inverted_index.get(tok)
             if matched:
                 candidate_ids.update(matched)
@@ -70,8 +132,42 @@ class PolicyIndex:
         scored: list[dict] = []
         for idx in candidate_ids:
             doc = self.documents[idx]
-            title_hits = len(query_tokens & doc.title_tokens)
-            body_hits = len(query_tokens & doc.body_tokens)
+
+            bm25_orig = 0.0
+            for tok in orig_tokens:
+                t_score = _bm25_term_score(
+                    doc.title_tf.get(tok, 0),
+                    doc.title_len,
+                    self.avg_title_len,
+                    self.df_title.get(tok, 0),
+                    self.doc_count,
+                )
+                b_score = _bm25_term_score(
+                    doc.body_tf.get(tok, 0),
+                    doc.body_len,
+                    self.avg_body_len,
+                    self.df_body.get(tok, 0),
+                    self.doc_count,
+                )
+                bm25_orig += t_score * 2.5 + b_score
+
+            bm25_exp = 0.0
+            for tok in expanded_token_set:
+                t_score = _bm25_term_score(
+                    doc.title_tf.get(tok, 0),
+                    doc.title_len,
+                    self.avg_title_len,
+                    self.df_title.get(tok, 0),
+                    self.doc_count,
+                )
+                b_score = _bm25_term_score(
+                    doc.body_tf.get(tok, 0),
+                    doc.body_len,
+                    self.avg_body_len,
+                    self.df_body.get(tok, 0),
+                    self.doc_count,
+                )
+                bm25_exp += t_score * 2.5 + b_score
 
             if canonical_category:
                 if doc.has_category_section:
@@ -82,7 +178,7 @@ class PolicyIndex:
                 cat_match = False
 
             cat_bonus = 4.0 if cat_match else 0.0
-            score = title_hits * 3.0 + body_hits * 1.0 + cat_bonus
+            score = bm25_orig + 0.65 * bm25_exp + cat_bonus
 
             if score > 0:
                 scored.append(
@@ -101,7 +197,7 @@ class PolicyIndex:
                 )
 
         # 排序规则：显式指定类目时，该类目的专属政策一律优先；
-        # 同档内按相关性分数降序，最后以文件名保证结果稳定可复现。
+        # 同档内按 BM25 相关性分数降序，最后以文件名保证结果稳定可复现。
         scored.sort(key=lambda x: (not x["in_category"], -x["score"], x["file"]))
         return scored[: max(1, min(top_k, 5))]
 
@@ -111,21 +207,44 @@ _INDEX_LOCK = threading.RLock()
 _INDEX_CACHE: dict[Path, PolicyIndex] = {}
 
 
-def _tokenize(text: str) -> frozenset[str]:
-    """提取中英文关键词及中文 2-gram，兼顾召回与精确匹配。"""
-    tokens: set[str] = set()
+def _tokenize_list(text: str) -> list[str]:
+    """保留词频的中英文及中文 2-gram 切词列表，供 BM25 TF 与文档长度计算。"""
+    tokens: list[str] = []
     for seg in _WORD_RE.findall(text.lower()):
         if seg.isascii():
-            tokens.add(seg)
+            tokens.append(seg)
         else:
             if len(seg) <= 2:
-                tokens.add(seg)
+                tokens.append(seg)
             else:
                 for i in range(len(seg) - 1):
-                    tokens.add(seg[i : i + 2])
+                    tokens.append(seg[i : i + 2])
                 for ch in seg:
-                    tokens.add(ch)
-    return frozenset(tokens)
+                    tokens.append(ch)
+    return tokens
+
+
+def _tokenize(text: str) -> frozenset[str]:
+    """提取中英文关键词及中文 2-gram 去重集合，兼顾召回与精确匹配。"""
+    return frozenset(_tokenize_list(text))
+
+
+def _expand_query_terms(clean_query: str) -> tuple[list[str], list[str]]:
+    """根据售后口语同义词词典扩展查询词，返回 (扩展规范词列表, 扩展切词列表)。"""
+    lowered = clean_query.lower()
+    expanded_terms: list[str] = []
+    seen: set[str] = set()
+    for triggers, expansions in _SYNONYM_GROUPS:
+        if any(t in lowered for t in triggers):
+            for term in expansions:
+                if term.lower() not in lowered and term not in seen:
+                    seen.add(term)
+                    expanded_terms.append(term)
+
+    expanded_tokens: list[str] = []
+    for term in expanded_terms:
+        expanded_tokens.extend(_tokenize_list(term))
+    return expanded_terms, expanded_tokens
 
 
 def _extract_title(content: str, fallback: str) -> str:
@@ -172,6 +291,8 @@ def _build_policy_index(target_dir: Path) -> PolicyIndex:
         category_section = sections.get("适用类目", "")
         categories, all_categories = _extract_categories(category_section)
         time_limit = sections.get("时效", "")
+        title_list = _tokenize_list(title)
+        body_list = _tokenize_list(content)
         docs.append(
             PolicyDocument(
                 file=path.name,
@@ -181,8 +302,12 @@ def _build_policy_index(target_dir: Path) -> PolicyIndex:
                 all_categories=all_categories,
                 time_limit=time_limit,
                 has_category_section=bool(category_section),
-                title_tokens=_tokenize(title),
-                body_tokens=_tokenize(content),
+                title_tokens=frozenset(title_list),
+                body_tokens=frozenset(body_list),
+                title_tf=dict(Counter(title_list)),
+                title_len=len(title_list),
+                body_tf=dict(Counter(body_list)),
+                body_len=len(body_list),
             )
         )
     return PolicyIndex(policy_dir=target_dir, documents=docs)
@@ -262,12 +387,14 @@ def search_policy(
     # 宽进严出：把 "生鲜" / "Fresh-Food" 这类自由输入归一化为 SOP 里的规范类目，
     # 识别不了不报错，但要在返回里给 warning，避免「静默回退成全量检索」这种哑巴失败。
     canonical_category, category_warning = normalize_category(category)
+    expanded_terms, _ = _expand_query_terms(clean_query)
     hits = index.query(clean_query, canonical_category=canonical_category, top_k=top_k)
 
     resp_data: dict = {
         "query": clean_query,
         "normalized_category": canonical_category,
         "index_source": "memory",
+        "expanded_terms": expanded_terms,
         "hits": hits,
     }
     if category_warning:
