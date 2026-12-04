@@ -7,6 +7,7 @@ __pycache__/
 data/*.db
 data/*.db-wal
 data/*.db-shm
+data/logs/
 .idea/
 # 临时脚本/临时库（shell 缺 TEMP 时 tempfile 会回落到项目根）
 tmp*/

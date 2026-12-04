@@ -15,6 +15,7 @@ def db_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     # checkpoints.db 也要指到临时目录，否则 lifespan 会在 data/ 下建库
     monkeypatch.setattr(settings, "db_path", str(test_db))
     monkeypatch.setattr(settings, "checkpoint_db_path", str(tmp_path / "test_checkpoints.db"))
+    monkeypatch.setattr(settings, "trace_log_path", str(tmp_path / "agent_calls.jsonl"))
     return test_db
 
 

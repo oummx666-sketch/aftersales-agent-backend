@@ -2,8 +2,10 @@ import json
 import sqlite3
 from typing import Any
 
-from fastapi import APIRouter, Header, Request
+from fastapi import APIRouter, Header, Query, Request
+from fastapi.responses import PlainTextResponse
 
+from app.agent.tracer import clear_call_logs, read_recent_call_logs
 from app.config import settings
 from app.db.database import db_session
 from app.db.seed import seed_data
@@ -274,7 +276,39 @@ def reset_demo_data(request: Request) -> ApiResponse[dict]:
             finally:
                 ckpt_conn.close()
 
+    clear_call_logs()
+
     return ApiResponse[dict](
         data={"reset": True, "orders": orders_count},
         request_id=getattr(request.state, "request_id", ""),
+    )
+
+
+@router.get("/logs/recent", response_model=ApiResponse[dict])
+def get_recent_call_logs(
+    request: Request,
+    limit: int = Query(default=50, ge=1, le=200),
+    thread_id: str | None = Query(default=None),
+) -> ApiResponse[dict]:
+    """查询落盘在独立 JSONL 文件中的最近调用链路日志。"""
+    items = read_recent_call_logs(limit=limit, thread_id=thread_id)
+    return ApiResponse[dict](
+        data={
+            "log_file": settings.trace_log_path,
+            "count": len(items),
+            "items": items,
+        },
+        request_id=getattr(request.state, "request_id", ""),
+    )
+
+
+@router.get("/logs/download", include_in_schema=True)
+def download_call_logs() -> PlainTextResponse:
+    """下载独立 JSONL 调用日志文件（agent_calls.jsonl）。"""
+    log_path = settings.resolved_trace_log_path
+    content = log_path.read_text(encoding="utf-8") if log_path.exists() else ""
+    return PlainTextResponse(
+        content=content,
+        media_type="application/x-ndjson; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="agent_calls.jsonl"'},
     )

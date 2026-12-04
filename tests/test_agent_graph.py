@@ -43,6 +43,7 @@ def agent_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(settings, "db_path", str(test_db))
     monkeypatch.setattr(settings, "checkpoint_db_path", str(cp_db))
     monkeypatch.setattr(settings, "policy_dir", str(policy_dir))
+    monkeypatch.setattr(settings, "trace_log_path", str(tmp_path / "agent_calls.jsonl"))
 
     seed_data(test_db)
     generate_all_policies(target_dir=policy_dir)

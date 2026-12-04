@@ -134,9 +134,18 @@ def test_demo_page_served(client: TestClient):
     assert resp.status_code == 200
     assert "text/html" in resp.headers["content-type"]
     assert "可控电商售后 Agent 演示台" in resp.text
-    for expected in ("/api/v1/orders", "/api/v1/metrics/summary", "/api/v1/demo/reset", "OUTPUT_BLOCK"):
-        assert expected in resp.text
-    for expected in ("/api/v1/orders", "/api/v1/metrics/summary", "/api/v1/demo/reset", "OUTPUT_BLOCK"):
+    for expected in (
+        "/api/v1/orders",
+        "/api/v1/metrics/summary",
+        "/api/v1/demo/reset",
+        "/api/v1/logs/recent",
+        "/api/v1/logs/download",
+        "OUTPUT_BLOCK",
+        "colSplitter",
+        "rowSplitter",
+        "logDrawer",
+        "sessionTabs",
+    ):
         assert expected in resp.text
 
 

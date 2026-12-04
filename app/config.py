@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     db_path: str = "data/aftersales.db"
     checkpoint_db_path: str = "data/checkpoints.db"
     policy_dir: str = "data/policies"
+    trace_log_path: str = "data/logs/agent_calls.jsonl"
 
     deepseek_api_key: str = ""
     deepseek_base_url: str = "https://api.deepseek.com"
@@ -43,6 +44,10 @@ class Settings(BaseSettings):
     @property
     def resolved_policy_dir(self) -> Path:
         return self._resolve(self.policy_dir)
+
+    @property
+    def resolved_trace_log_path(self) -> Path:
+        return self._resolve(self.trace_log_path)
 
 
 settings = Settings()
